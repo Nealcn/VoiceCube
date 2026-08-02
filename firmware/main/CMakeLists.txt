@@ -5,6 +5,7 @@ idf_component_register(
         "opus_encoder.c"
         "ble_service.c"
         "display.c"
+        "font.c"
         "button.c"
         "es8311_audio.c"
     INCLUDE_DIRS

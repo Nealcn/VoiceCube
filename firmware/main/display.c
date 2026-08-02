@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdio.h>
 #include <math.h>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846f
@@ -6,6 +7,8 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "esp_random.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
@@ -13,6 +16,7 @@
 #include "freertos/task.h"
 
 #include "display.h"
+#include "font.h"
 
 static const char *TAG = "display";
 
@@ -38,6 +42,28 @@ static disp_state_t s_state = DISP_STATE_IDLE;
 static bool s_ble_connected = false;
 static TaskHandle_t s_anim = NULL;
 static uint8_t *s_fb = NULL;  // MSB-first byte pairs, DMA-aligned
+
+// ---- Scene state ----
+static disp_state_t s_bg_state = (disp_state_t)0xFF;  // which state's static bg is in fb
+static int64_t s_state_since_ms = 0;                   // wall time of last state change
+
+// ---- Dirty region (flushed once per frame) ----
+static int s_dx, s_dy, s_dw, s_dh;
+static void dirty_reset(void) { s_dw = 0; }
+static void mark_dirty_full(void) { s_dx = 0; s_dy = 0; s_dw = W; s_dh = H; }
+static void mark_dirty(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (s_dw == 0) {
+        s_dx = x; s_dy = y; s_dw = w; s_dh = h;
+        return;
+    }
+    int x0 = s_dx < x ? s_dx : x;
+    int y0 = s_dy < y ? s_dy : y;
+    int x1 = (s_dx + s_dw) > (x + w) ? (s_dx + s_dw) : (x + w);
+    int y1 = (s_dy + s_dh) > (y + h) ? (s_dy + s_dh) : (y + h);
+    s_dx = x0; s_dy = y0; s_dw = x1 - x0; s_dh = y1 - y0;
+}
 
 // ---- SPI with DC callback ----
 static void spi_pre_cb(spi_transaction_t *t) {
@@ -111,150 +137,468 @@ static esp_err_t lp5562_init(void) {
     return ESP_OK;
 }
 
-// ---- Drawing ----
+// ---- Colors ----
 #define RGB565(r,g,b) ((((r)>>3)<<11)|(((g)>>2)<<5)|((b)>>3))
-#define C_BLACK   RGB565(0,0,0)
-#define C_WHITE   RGB565(255,255,255)
-#define C_RED     RGB565(255,0,0)
-#define C_GREEN   RGB565(0,255,0)
-#define C_BLUE    RGB565(0,0,200)
-#define C_DBLUE   RGB565(0,0,80)
-#define C_YELLOW_BG RGB565(200,180,0)
+static const uint16_t C_BLACK       = RGB565(0,0,0);
+static const uint16_t C_WHITE       = RGB565(255,255,255);
+static const uint16_t C_NEAR_WHITE  = RGB565(224,232,244);  // soft white text on dark bg
+static const uint16_t C_DARK_TEXT   = RGB565(40,34,22);     // text on yellow bg
+static const uint16_t C_BTN_GREEN   = RGB565(0,200,92);     // idle record button disc
+static const uint16_t C_BTN_GREEN_DIM = RGB565(0,118,58);   // dimmed when disconnected
+static const uint16_t C_BTN_RING    = RGB565(0,150,72);     // button outer ring
+static const uint16_t C_DOT_GREEN   = RGB565(64,255,130);   // BLE connected dot
+static const uint16_t C_DOT_GRAY    = RGB565(96,98,104);    // BLE disconnected dot
+static const uint16_t C_EQ_ALT      = RGB565(238,206,206);  // alternating EQ bar
 
+// ---- Forward declarations ----
+static void px(int x, int y, uint16_t c);
+static void blend_px(int x, int y, uint16_t fg, int a);
+static void rect(int x, int y, int w, int h, uint16_t c);
+static void circle_aa(int cx, int cy, float r, uint16_t c, bool fill, float alpha);
+static void ring_aa(int cx, int cy, float r, uint16_t c, float alpha, float width);
+static void line_aa(int x0, int y0, int x1, int y1, float w, uint16_t c);
+static void round_rect_aa(int x0, int y0, int x1, int y1, float r, uint16_t c);
+static void draw_text_centered(int cx, int y, const char *s, uint16_t color);
+static void flush_rect(int x, int y, int w, int h);
+
+// ---- Gradient ----
+static uint16_t s_grad_lut[256];  // precomputed radial falloff, index 0=center
+
+static void grad_build(uint16_t c0, uint16_t c1)
+{
+    int r0 = (c0 >> 11) & 0x1F, g0 = (c0 >> 5) & 0x3F, b0 = c0 & 0x1F;
+    int r1 = (c1 >> 11) & 0x1F, g1 = (c1 >> 5) & 0x3F, b1 = c1 & 0x1F;
+    for (int i = 0; i < 256; i++) {
+        int r = r0 + ((r1 - r0) * i + 127) / 255;
+        int g = g0 + ((g1 - g0) * i + 127) / 255;
+        int b = b0 + ((b1 - b0) * i + 127) / 255;
+        s_grad_lut[i] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+}
+
+// 4x4 Bayer dither mask — breaks gradient banding
+static const uint8_t s_bayer[16] = {
+    0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
+};
+
+static void bg_radial(int cx, int cy, uint16_t c0, uint16_t c1)
+{
+    grad_build(c0, c1);
+    int r2max = 1;
+    int corners[4][2] = {{0,0},{W-1,0},{0,H-1},{W-1,H-1}};
+    for (int i = 0; i < 4; i++) {
+        int dx = corners[i][0] - cx, dy = corners[i][1] - cy;
+        int d2 = dx*dx + dy*dy;
+        if (d2 > r2max) r2max = d2;
+    }
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            int dx = x - cx, dy = y - cy;
+            float t = (float)(dx*dx + dy*dy) * 255.0f / (float)r2max
+                    + ((int)s_bayer[((y & 3) << 2) | (x & 3)] - 8) * 0.5f;
+            if (t < 0) t = 0;
+            else if (t > 255) t = 255;
+            px(x, y, s_grad_lut[(int)t]);
+        }
+    }
+}
+
+static void clear_screen(void)
+{
+    memset(s_fb, 0, W * H * 2);
+}
+
+// ---- Drawing primitives ----
 static void px(int x, int y, uint16_t c) {
     if (x<0||x>=W||y<0||y>=H) return;
     int i = (y*W+x)*2;
     s_fb[i] = c>>8; s_fb[i+1] = c&0xFF;
 }
-static void rect(int x,int y,int w,int h,uint16_t c,int f) {
-    for (int j=y;j<y+h&&j<H;j++) for (int i=x;i<x+w&&i<W;i++) if(f||j==y||j==y+h-1||i==x||i==x+w-1) px(i,j,c);
-}
-static void circle(int cx,int cy,int r,uint16_t c,int f) {
-    for (int y=cy-r;y<=cy+r;y++) for (int x=cx-r;x<=cx+r;x++) {
-        int d=(x-cx)*(x-cx)+(y-cy)*(y-cy);
-        if (f?d<=r*r:d>=(r-1)*(r-1)&&d<=(r+1)*(r+1)) px(x,y,c);
-    }
-}
-static void clear(uint16_t c) {
-    uint8_t hi=c>>8, lo=c&0xFF;
-    for (int i=0;i<W*H;i++) { s_fb[i*2]=hi; s_fb[i*2+1]=lo; }
-}
-static void flush(void) {
-    // Acquire bus — no other SPI devices can interrupt
-    spi_device_acquire_bus(s_spi, portMAX_DELAY);
 
-    // CASET: full visible width
-    spi_cmd_hold(0x2A, true);
-    spi_data_hold((uint8_t[]){0x00,0x00,0x00,0x7F}, 4, true);
-    // RASET: GC9107 has 160 rows of internal RAM; visible 128 rows
-    // start at offset 32. Write to rows 32..159.
-    spi_cmd_hold(0x2B, true);
-    spi_data_hold((uint8_t[]){0x00,LCD_ROW_OFFSET,0x00,LCD_ROW_OFFSET+H-1}, 4, true);
-    spi_cmd_hold(0x2C, true);
-
-    // Pixel data in one burst, CS de-asserted after last byte
-    spi_data_hold(s_fb, W * H * 2, false);
-
-    spi_device_release_bus(s_spi);
-}
-static void mic(int cx,int cy,int sz,uint16_t c) {
-    int bw=sz*5/16, bh=sz*4/10, r=bw/2;
-    if (bw<6) bw=6;
-    int btx=cx-bw/2, bty=cy+r;
-    circle(cx,cy-r/2,r,c,1);
-    rect(btx,bty,bw,bh,c,1);
-    int sw=bw/4; if(sw<2) sw=2;
-    rect(cx-sw/2,bty+bh-2,sw,sz/8+2,c,1);
+// Blend fg over existing framebuffer pixel with alpha a (0..255)
+static void blend_px(int x, int y, uint16_t fg, int a) {
+    if (x<0||x>=W||y<0||y>=H) return;
+    if (a <= 0) return;
+    if (a >= 255) { px(x, y, fg); return; }
+    int i = (y*W+x)*2;
+    uint16_t bg = (uint16_t)((s_fb[i] << 8) | s_fb[i+1]);
+    int fr = (fg>>11)&0x1F, fg2 = (fg>>5)&0x3F, fb = fg&0x1F;
+    int br = (bg>>11)&0x1F, bg2 = (bg>>5)&0x3F, bb = bg&0x1F;
+    int r = br + ((fr-br)*a + 127)/255;
+    int g = bg2 + ((fg2-bg2)*a + 127)/255;
+    int b = bb + ((fb-bb)*a + 127)/255;
+    uint16_t c = (uint16_t)((r<<11) | (g<<5) | b);
+    s_fb[i] = c>>8; s_fb[i+1] = c&0xFF;
 }
 
-// ---- Screens ----
-static void s_idle(void) {
-    clear(C_DBLUE);
-    // Large centered circle (looks like a record button)
-    circle(64,55,25,RGB565(0,180,0),1);
-    circle(64,55,15,RGB565(0,100,0),1);
-    // BLE connection indicator: small green dot in top-right
-    if (s_ble_connected) {
-        circle(120, 8, 4, RGB565(0, 255, 0), 1);
-        circle(120, 8, 3, RGB565(0, 200, 0), 1);
-    }
+static void rect(int x,int y,int w,int h,uint16_t c) {
+    for (int j=y;j<y+h&&j<H;j++) for (int i=x;i<x+w&&i<W;i++) px(i,j,c);
 }
-static void s_rec(int ph) {
-    clear(C_RED); mic(64,55,60,C_WHITE);
-    for(int i=0;i<6;i++){ int bh=10+(ph+i*4)%25; rect(95,65-bh+i*5,6,bh,i%2?C_WHITE:RGB565(200,200,200),1); }
-}
-static void s_think(int ph) {
-    clear(C_YELLOW_BG); mic(64,55,60,RGB565(0,0,0));
-    for (int a = 0; a < 360; a += 30) {
-        int d = (a / 30 + ph / 3) % 12;
-        if (d < 6) {
-            float r = a * (M_PI / 180.0f);
-            int sx = 64 + (int)(35 * cosf(r));
-            int sy = 50 + (int)(35 * sinf(r));
-            circle(sx, sy, 3, RGB565(0, 0, 0), 1);
+
+// AA circle. fill=true: disc with feathered edge; fill=false: 3px outline.
+// alpha scales overall opacity (1.0 = opaque).
+// sqrtf is only evaluated in the narrow edge band (squared-distance prefilter).
+static void circle_aa(int cx, int cy, float r, uint16_t c, bool fill, float alpha) {
+    int r0 = (int)(r + 1.5f);
+    int a_solid = (int)(alpha * 255.0f);
+    float band = fill ? 0.5f : 1.5f;
+    float lo = r - band, hi = r + band;
+    float lo2 = lo * lo, hi2 = hi * hi;
+    for (int y = cy - r0; y <= cy + r0; y++) {
+        for (int x = cx - r0; x <= cx + r0; x++) {
+            if (x < 0 || x >= W || y < 0 || y >= H) continue;
+            int d2 = (x-cx)*(x-cx) + (y-cy)*(y-cy);
+            if (d2 < lo2) {
+                if (fill) blend_px(x, y, c, a_solid);
+                continue;
+            }
+            if (d2 > hi2) continue;
+            float d = sqrtf((float)d2);
+            if (fill) {
+                int a = (int)((hi - d) * 255.0f * alpha);
+                blend_px(x, y, c, a);
+            } else {
+                float wdt = fabsf(d - r);
+                int a = (int)((band - wdt) / band * 255.0f * alpha);
+                blend_px(x, y, c, a);
+            }
         }
     }
+}
+
+// Expanding ring with alpha falloff across its width.
+static void ring_aa(int cx, int cy, float r, uint16_t c, float alpha, float width) {
+    int r0 = (int)(r + width + 1);
+    float lo = r - width, hi = r + width;
+    float lo2 = lo * lo, hi2 = hi * hi;
+    for (int y = cy - r0; y <= cy + r0; y++) {
+        for (int x = cx - r0; x <= cx + r0; x++) {
+            if (x < 0 || x >= W || y < 0 || y >= H) continue;
+            int d2 = (x-cx)*(x-cx) + (y-cy)*(y-cy);
+            if (d2 < lo2 || d2 > hi2) continue;
+            float d = sqrtf((float)d2);
+            float wdt = fabsf(d - r);
+            int a = (int)((1.0f - wdt / width) * 255.0f * alpha);
+            blend_px(x, y, c, a);
+        }
+    }
+}
+
+// Thick AA line (drawn as overlapping circles along the path).
+static void line_aa(int x0, int y0, int x1, int y1, float w, uint16_t c) {
+    float dx = (float)(x1 - x0), dy = (float)(y1 - y0);
+    float len = sqrtf(dx*dx + dy*dy);
+    if (len < 0.5f) return;
+    int n = (int)(len * 2.0f);
+    for (int i = 0; i <= n; i++) {
+        float t = (float)i / (float)n;
+        circle_aa((int)(x0 + dx*t + 0.5f), (int)(y0 + dy*t + 0.5f), w*0.5f, c, true, 1.0f);
+    }
+}
+
+// Filled rounded rectangle (AA corners).
+static void round_rect_aa(int x0, int y0, int x1, int y1, float r, uint16_t c) {
+    int rr = (int)r;
+    rect(x0 + rr, y0, x1 - x0 - 2*rr + 1, y1 - y0 + 1, c);
+    rect(x0, y0 + rr, x1 - x0 + 1, y1 - y0 - 2*rr + 1, c);
+    circle_aa(x0 + rr, y0 + rr, r, c, true, 1.0f);
+    circle_aa(x1 - rr, y0 + rr, r, c, true, 1.0f);
+    circle_aa(x0 + rr, y1 - rr, r, c, true, 1.0f);
+    circle_aa(x1 - rr, y1 - rr, r, c, true, 1.0f);
+}
+
+// Programmatic mic icon: capsule body + semicircle head + stand.
+static void mic_aa(int cx, int cy, float s, uint16_t c) {
+    float w = s * 0.34f, h = s * 0.44f, r = w / 2.0f;
+    int x0 = (int)(cx - w/2), x1 = (int)(cx + w/2);
+    int y0 = (int)(cy - h/2), y1 = (int)(cy + h/2);
+    round_rect_aa(x0, y0, x1, y1, r, c);
+    circle_aa(cx, y0, r, c, false, 1.0f);  // head arc (bottom half hidden by capsule)
+    int sy0 = y1, sy1 = (int)(cy + h/2 + s*0.18f);
+    line_aa(cx, sy0, cx, sy1, w*0.4f, c);  // stand
+    int by = sy1 - 2;
+    round_rect_aa((int)(cx - w*0.85f), by, (int)(cx + w*0.85f), by + 2, 1.2f, c);  // base bar
+}
+
+// ---- Text ----
+static void draw_glyph(int x, int y, const font_glyph_t *g, uint16_t c) {
+    int bpr = (g->w + 7) / 8;
+    for (int row = 0; row < g->h; row++) {
+        const uint8_t *r = g->data + row * bpr;
+        for (int col = 0; col < g->w; col++) {
+            if (r[col >> 3] & (0x80 >> (col & 7))) px(x + col, y + row, c);
+        }
+    }
+}
+
+static int text_width(const char *s) {
+    int total = 0;
+    while (*s) {
+        int cp = font_utf8_next(&s);
+        if (cp < 0) break;
+        const font_glyph_t *g = font_lookup((uint32_t)cp);
+        total += g ? g->adv : FONT_GLYPH_H;
+    }
+    return total;
+}
+
+// Draw UTF-8 text horizontally centered on cx, top row at y.
+static void draw_text_centered(int cx, int y, const char *s, uint16_t color) {
+    int x = cx - text_width(s) / 2;
+    while (*s) {
+        int cp = font_utf8_next(&s);
+        if (cp < 0) break;
+        const font_glyph_t *g = font_lookup((uint32_t)cp);
+        if (!g) { x += FONT_GLYPH_H; continue; }
+        draw_glyph(x, y, g, color);
+        x += g->adv;
+    }
+}
+
+// ---- Static background per state (rendered once per scene) ----
+static void ensure_bg(disp_state_t s)
+{
+    if (s_bg_state == s) return;
+    s_bg_state = s;
+    switch (s) {
+    case DISP_STATE_IDLE:
+        bg_radial(64, 60, RGB565(26,44,118), RGB565(5,9,36));
+        break;
+    case DISP_STATE_RECORDING:
+        bg_radial(48, 40, RGB565(202,48,44), RGB565(98,12,16));
+        break;
+    case DISP_STATE_THINKING:
+        bg_radial(64, 56, RGB565(216,192,44), RGB565(124,102,10));
+        break;
+    case DISP_STATE_CONFIRMED:
+        bg_radial(64, 48, RGB565(36,170,68), RGB565(8,74,32));
+        break;
+    case DISP_STATE_CANCELLED:
+        bg_radial(64, 48, RGB565(202,48,44), RGB565(98,12,16));
+        break;
+    case DISP_STATE_ERROR:
+        bg_radial(64, 48, RGB565(150,22,24), RGB565(56,8,10));
+        break;
+    }
+    mark_dirty_full();
+}
+
+// ---- Scenes ----
+static void scene_idle(void)
+{
+    ensure_bg(DISP_STATE_IDLE);
+    int cx = 64, cy = 50;
+    // record button: outer ring + disc + subtle inner bevel
+    circle_aa(cx, cy, 24.0f, C_BTN_RING, false, 1.0f);
+    circle_aa(cx, cy, 15.0f, s_ble_connected ? C_BTN_GREEN : C_BTN_GREEN_DIM, true, 1.0f);
+    ring_aa(cx, cy, 13.4f, C_WHITE, s_ble_connected ? 0.20f : 0.08f, 1.2f);
+    // BLE indicator (top-right)
+    if (s_ble_connected) {
+        ring_aa(120, 8, 5.5f, C_DOT_GREEN, 0.30f, 1.5f);
+        circle_aa(120, 8, 3.0f, C_DOT_GREEN, true, 1.0f);
+    } else {
+        circle_aa(120, 8, 2.5f, C_DOT_GRAY, true, 1.0f);
+    }
+    draw_text_centered(64, 88, s_ble_connected ? "就绪" : "未连接", C_NEAR_WHITE);
+    mark_dirty(40, 2, 86, 102);  // button + dot + text union
+}
+
+// EQ bar envelope followers (attack fast / decay slow — no random jumps)
+static float s_eq[6];
+static float s_eq_tgt[6];
+static int64_t s_eq_next_tgt_ms = 0;
+static void update_eq(int64_t t_ms)
+{
+    if (t_ms >= s_eq_next_tgt_ms) {
+        s_eq_next_tgt_ms = t_ms + 120 + (esp_random() % 120);
+        for (int i = 0; i < 6; i++) {
+            s_eq_tgt[i] = (float)(esp_random() % 1000) / 1000.0f;
+        }
+    }
+    for (int i = 0; i < 6; i++) {
+        float k = (s_eq_tgt[i] > s_eq[i]) ? 0.35f : 0.06f;
+        s_eq[i] += (s_eq_tgt[i] - s_eq[i]) * k;
+    }
+}
+
+static void scene_rec(int64_t t_ms)
+{
+    ensure_bg(DISP_STATE_RECORDING);
+    int cx = 56, cy = 46;
+    // 3 expanding wave rings, 400ms apart, 1200ms period
+    for (int i = 0; i < 3; i++) {
+        int age = (int)((t_ms - s_state_since_ms - i * 400) % 1200);
+        if (age < 0) age += 1200;
+        float p = (float)age / 1200.0f;
+        ring_aa(cx, cy, 14.0f + p * 26.0f, C_WHITE, (1.0f - p) * 0.5f, 1.6f);
+    }
+    mic_aa(cx, cy, 46.0f, C_WHITE);
+    // EQ bars (right side)
+    update_eq(t_ms);
+    for (int i = 0; i < 6; i++) {
+        int bh = 14 + (int)(s_eq[i] * 30.0f);
+        rect(97 + i * 5, 66 - bh, 3, bh, (i % 2) ? C_WHITE : C_EQ_ALT);
+    }
+    // labels
+    draw_text_centered(64, 80, "录音中", C_WHITE);
+    char buf[8];
+    int secs = (int)((t_ms - s_state_since_ms) / 1000);
+    snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
+    draw_text_centered(64, 99, buf, C_WHITE);
+    mark_dirty(14, 4, 113, 111);
+}
+
+static void scene_think(int64_t t_ms)
+{
+    ensure_bg(DISP_STATE_THINKING);
+    mic_aa(64, 50, 44.0f, C_DARK_TEXT);
+    // 6 dots orbiting smoothly (float phase, no stepping)
+    float base = (float)t_ms * 0.0022f;
+    for (int i = 0; i < 6; i++) {
+        float a = base + (float)i * (M_PI / 3.0f);
+        int sx = 64 + (int)(30.0f * cosf(a));
+        int sy = 50 + (int)(30.0f * sinf(a));
+        circle_aa(sx, sy, 2.5f, C_DARK_TEXT, true, 1.0f);
+    }
+    // fading trail behind the leading dot
+    for (int k = 1; k <= 3; k++) {
+        float a = base - k * 0.32f;
+        int sx = 64 + (int)(30.0f * cosf(a));
+        int sy = 50 + (int)(30.0f * sinf(a));
+        float al = 0.30f - k * 0.08f;
+        if (al > 0.0f) circle_aa(sx, sy, 2.0f, C_DARK_TEXT, true, al);
+    }
+    draw_text_centered(64, 86, "识别中", C_DARK_TEXT);
+    mark_dirty(31, 17, 66, 85);
+}
+
+// scale-in helper: ease-out over first 375ms of an 800ms one-shot
+static float pop_scale(int64_t t_ms)
+{
+    float p = (float)(t_ms - s_state_since_ms) / 800.0f;
+    if (p > 1.0f) p = 1.0f;
+    float s = 1.0f;
+    if (p < 0.375f) {
+        float q = p / 0.375f;
+        s = 1.0f - (1.0f - q) * (1.0f - q);
+    }
+    return s;
+}
+
+static void scene_confirm(int64_t t_ms)
+{
+    ensure_bg(DISP_STATE_CONFIRMED);
+    float p = (float)(t_ms - s_state_since_ms) / 800.0f;
+    if (p > 1.0f) p = 1.0f;
+    ring_aa(64, 54, 14.0f + p * 24.0f, C_WHITE, (1.0f - p) * 0.45f, 2.0f);
+    float s = pop_scale(t_ms);
+    int cx = 64, cy = 54;
+    line_aa((int)(cx - 22*s), (int)(cy + 2*s), (int)(cx - 10*s), (int)(cy + 14*s), 3.5f, C_WHITE);
+    line_aa((int)(cx - 10*s), (int)(cy + 14*s), (int)(cx + 22*s), (int)(cy - 14*s), 3.5f, C_WHITE);
+    draw_text_centered(64, 88, "已复制", C_WHITE);
+    mark_dirty(26, 16, 76, 88);
+}
+
+static void scene_cancel(int64_t t_ms)
+{
+    ensure_bg(DISP_STATE_CANCELLED);
+    float s = pop_scale(t_ms);
+    int cx = 64, cy = 54;
+    line_aa((int)(cx - 20*s), (int)(cy - 20*s), (int)(cx + 20*s), (int)(cy + 20*s), 3.5f, C_WHITE);
+    line_aa((int)(cx - 20*s), (int)(cy + 20*s), (int)(cx + 20*s), (int)(cy - 20*s), 3.5f, C_WHITE);
+    draw_text_centered(64, 88, "已取消", C_WHITE);
+    mark_dirty(40, 30, 48, 74);
+}
+
+static void scene_error(int64_t t_ms)
+{
+    ensure_bg(DISP_STATE_ERROR);
+    int phase = (int)((t_ms - s_state_since_ms) / 200) % 2;
+    if (phase) {
+        // dark overlay
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) blend_px(x, y, C_BLACK, 150);
+    }
+    rect(61, 40, 6, 26, C_WHITE);
+    circle_aa(64, 74, 3.5f, C_WHITE, true, 1.0f);
+    draw_text_centered(64, 90, "出错", C_WHITE);
+    mark_dirty_full();
 }
 
 // ---- Animation ----
-static void anim(void *p) {
-    int ph = 0;
-    TickType_t delay_ms = pdMS_TO_TICKS(100);
-    while (1) {
+static void anim(void *p)
+{
+    (void)p;
+    for (;;) {
+        int64_t t_ms = esp_timer_get_time() / 1000;
         disp_state_t s = s_state;
+        int delay_ms = 100;
+        dirty_reset();
+
         switch (s) {
         case DISP_STATE_IDLE:
-            s_idle(); flush();
-            delay_ms = pdMS_TO_TICKS(100);   // 10 fps — low CPU when idle
+            scene_idle();
+            delay_ms = 100;  // 10 fps while idle (P2 makes this event-driven)
             break;
 
         case DISP_STATE_RECORDING:
-            s_rec(ph++); flush();
-            delay_ms = pdMS_TO_TICKS(60);    // ~16 fps
+            scene_rec(t_ms);
+            delay_ms = 50;   // ~20 fps
             break;
 
         case DISP_STATE_THINKING:
-            s_think(ph++); flush();
-            delay_ms = pdMS_TO_TICKS(50);    // 20 fps
+            scene_think(t_ms);
+            delay_ms = 50;   // ~20 fps
             break;
 
         case DISP_STATE_CONFIRMED:
-            clear(C_GREEN);
-            for (int i = 0; i < 20; i++) {
-                px(50 + i, 60 + i / 2, C_WHITE);
-                px(50 + i, 61 + i / 2, C_WHITE);
-                px(105 - i, 70 + i / 2, C_WHITE);
-                px(105 - i, 71 + i / 2, C_WHITE);
-            }
-            flush(); vTaskDelay(pdMS_TO_TICKS(800));
-            s_state = DISP_STATE_IDLE;
-            continue;  // ← re-check state immediately, skip delay
+            scene_confirm(t_ms);
+            delay_ms = 33;
+            if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
+            break;
 
         case DISP_STATE_CANCELLED:
-            clear(C_RED);
-            for (int i = 0; i < 40; i++) {
-                px(44 + i, 44 + i, C_WHITE);
-                px(84 - i, 44 + i, C_WHITE);
-            }
-            flush(); vTaskDelay(pdMS_TO_TICKS(800));
-            s_state = DISP_STATE_IDLE;
-            continue;
+            scene_cancel(t_ms);
+            delay_ms = 33;
+            if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
+            break;
 
         case DISP_STATE_ERROR:
-            for (int i = 0; i < 4; i++) {
-                clear(i % 2 ? C_BLACK : C_RED);
-                flush();
-                vTaskDelay(pdMS_TO_TICKS(200));
-            }
-            s_state = DISP_STATE_IDLE;
-            continue;
+            scene_error(t_ms);
+            delay_ms = 33;
+            if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
+            break;
         }
-        vTaskDelay(delay_ms);
+
+        if (s_dw > 0) flush_rect(s_dx, s_dy, s_dw, s_dh);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }
 
+// ---- Partial flush (only the dirty region is pushed over SPI) ----
+static void flush_rect(int x, int y, int w, int h)
+{
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + h > H) h = H - y;
+    if (w <= 0 || h <= 0) return;
+
+    spi_device_acquire_bus(s_spi, portMAX_DELAY);
+    spi_cmd_hold(0x2A, true);
+    spi_data_hold((uint8_t[]){0x00, (uint8_t)x, 0x00, (uint8_t)(x + w - 1)}, 4, true);
+    spi_cmd_hold(0x2B, true);
+    spi_data_hold((uint8_t[]){0x00, (uint8_t)(LCD_ROW_OFFSET + y),
+                               0x00, (uint8_t)(LCD_ROW_OFFSET + y + h - 1)}, 4, true);
+    spi_cmd_hold(0x2C, true);
+    spi_data_hold(s_fb + (y * W + x) * 2, w * h * 2, false);
+    spi_device_release_bus(s_spi);
+}
+
+static void flush(void) { flush_rect(0, 0, W, H); }
+
 // ---- API ----
-esp_err_t display_init(void) {
+esp_err_t display_init(void)
+{
     // FB: aligned DMA memory (16-byte alignment for S3 cache/DMA)
     s_fb = heap_caps_aligned_alloc(16, W*H*2, MALLOC_CAP_DMA);
     if (!s_fb) {
@@ -285,23 +629,27 @@ esp_err_t display_init(void) {
 
     lcd_init();
 
-    // Clear + draw
-    clear(C_BLACK); flush();
-    s_idle(); flush();
+    // Draw the initial idle scene immediately (before the anim task starts)
+    clear_screen();
+    scene_idle();
+    flush();
 
     xTaskCreate(anim, "disp", 8192, NULL, 5, &s_anim);   // 8K — cosf/sinf need stack
     ESP_LOGI(TAG, "Display ready");
     return ESP_OK;
 }
 
-void display_set_ble_connected(bool connected) {
+void display_set_ble_connected(bool connected)
+{
     s_ble_connected = connected;
 }
 
-void display_set_state(disp_state_t state) {
+void display_set_state(disp_state_t state)
+{
     static const char *names[] = {"IDLE","REC","THINK","OK","CANCEL","ERR"};
     ESP_LOGI(TAG, "state => %s", state < 6 ? names[state] : "?");
     s_state = state;
+    s_state_since_ms = esp_timer_get_time() / 1000;
 }
 void display_set_brightness(uint8_t p) {
     if (!s_lp5562) return;
