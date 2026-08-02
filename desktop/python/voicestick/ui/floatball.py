@@ -3,6 +3,7 @@ import logging
 from PyQt5.QtWidgets import QWidget, QLabel, QTextEdit, QApplication, QPushButton
 from PyQt5.QtCore import Qt, QTimer, QPoint, QRect, QRectF, QEvent, pyqtSignal, pyqtSlot, QObject
 from PyQt5.QtGui import QPainter, QColor, QPen, QFontMetrics, QRadialGradient, QFont
+import ctypes.wintypes
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ class FloatingBallWindow(QWidget):
         self._edit = QTextEdit(self)
         self._edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._edit.setFocusPolicy(Qt.NoFocus)  # 禁止获取焦点，防止文字被输入到悬浮球自身
         self._edit.setStyleSheet(
             "QTextEdit{background:rgba(255,255,255,0.5);"
             "color:#1a1a1a;font-size:14px;border:1px solid transparent;"
@@ -93,7 +95,7 @@ class FloatingBallWindow(QWidget):
         # 卡死兜底：非空闲状态超过 15 秒自动回蓝
         self._recover = QTimer(self)
         self._recover.setSingleShot(True)
-        self._recover.timeout.connect(lambda: self._main.set_color(QColor(160, 220, 245, 200)))
+        self._recover.timeout.connect(self._recover_reset)
 
         # LLM callbacks (set externally by app.py)
         self._polish_cb = None
@@ -158,6 +160,12 @@ class FloatingBallWindow(QWidget):
             if self._accumulated:
                 self._text = "\n".join(self._accumulated) + "\n" + text
         self._show(self._text)
+
+    def _recover_reset(self):
+        """15s 卡死兜底：回蓝并清掉录音脉冲留下的红边"""
+        self._pulse.stop()
+        self._main.set_border(None)
+        self._main.set_color(QColor(160, 220, 245, 200))
 
     @pyqtSlot(str)
     def _on_status(self, s):
@@ -380,6 +388,21 @@ class FloatingBallWindow(QWidget):
     def paintEvent(self, event):
         super().paintEvent(event)
         # background rect layer removed per user request
+
+    # ========== Windows native event: 阻止窗口获得焦点 ==========
+
+    def nativeEvent(self, eventType, message):
+        """阻止悬浮球窗口成为前台窗口，确保键盘输入始终发往目标窗口"""
+        if eventType == "windows_generic_MSG":
+            msg = ctypes.wintypes.MSG.from_address(message.__int__())
+            if msg.message == 0x0021:  # WM_MOUSEACTIVATE
+                # MA_NOACTIVATE = 3 → 鼠标点击时不激活窗口
+                return True, 3
+            if msg.message == 0x0006:  # WM_ACTIVATE
+                low = msg.wParam & 0xFFFF
+                if low != 0:  # WA_ACTIVE or WA_CLICKACTIVE
+                    return True, 0  # 拒绝激活
+        return super().nativeEvent(eventType, message)
 
 
 # ========== Ball widget ==========
