@@ -8,7 +8,7 @@ from typing import Optional
 from PyQt5.QtWidgets import (
     QApplication, QSystemTrayIcon, QMenu, QMessageBox, QAction,
 )
-from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtCore import QTimer, Qt, QObject, pyqtSignal
 from PyQt5.QtGui import QIcon, QFont, QPixmap, QPainter, QColor, QPen
 
 from .config import AppConfig
@@ -22,6 +22,15 @@ from .ui.pairing import PairingDialog
 logger = logging.getLogger(__name__)
 
 
+class _ClipboardBridge(QObject):
+    """跨线程剪贴板桥：从后台线程安全地设置主线程剪贴板"""
+    copy_requested = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.copy_requested.connect(QApplication.clipboard().setText)
+
+
 class VoiceStickApp:
     def __init__(self, qapp: QApplication):
         self._qapp = qapp
@@ -31,6 +40,9 @@ class VoiceStickApp:
         self._ble = BleClient()
         self._asr = AsrClient(self._config.asr_server_url, self._config.asr_api_key)
         self._coordinator = Coordinator(self._ble, self._asr)
+        # 跨线程剪贴板桥（必须在主线程创建 QObject）
+        self._clipboard_bridge = _ClipboardBridge()
+        self._coordinator.clipboard_callback = self._clipboard_bridge.copy_requested.emit
         # 保存 coordinator 的 BLE 回调，避免被 app.py 覆盖后丢失
         self._coord_on_connected = self._ble.on_connected
         self._coord_on_disconnected = self._ble.on_disconnected
@@ -52,8 +64,6 @@ class VoiceStickApp:
 
         # 配置协调器
         self._coordinator.paste_on_final = self._config.paste_on_final
-        self._coordinator.press_enter_after_paste = self._config.press_enter_after_paste
-        self._coordinator.output_mode = self._config.output_mode
         self._coordinator.configure_translation(
             enabled=self._config.enable_translation,
             api_key=self._config.llm_api_key,
@@ -101,7 +111,8 @@ class VoiceStickApp:
         """异步初始化（后台执行，不阻塞）"""
         await self._coordinator.start()
         if self._config.paired_device_ids:
-            asyncio.create_task(self._scan_and_connect())
+            # 先直连上次的地址，不行再扫
+            asyncio.create_task(self._auto_reconnect())
 
     def shutdown(self):
         if self._loop:
@@ -192,8 +203,6 @@ class VoiceStickApp:
         dialog = SettingsDialog(self._config, self._qapp.activeWindow())
         if dialog.exec() and dialog.changed:
             self._coordinator.paste_on_final = self._config.paste_on_final
-            self._coordinator.press_enter_after_paste = self._config.press_enter_after_paste
-            self._coordinator.output_mode = self._config.output_mode
             self._coordinator.configure_translation(
                 enabled=self._config.enable_translation,
                 api_key=self._config.llm_api_key,
@@ -206,13 +215,6 @@ class VoiceStickApp:
                 prompt=self._config.polish_prompt,
                 before_translate=(self._config.polish_position == "before_translate"),
             )
-
-            async def reconnect():
-                await self._ble.disconnect()
-                if self._config.paired_device_ids:
-                    await self._scan_and_connect()
-
-            asyncio.run_coroutine_threadsafe(reconnect(), self._loop)
 
     def _show_about(self):
         QMessageBox.about(
@@ -249,6 +251,10 @@ class VoiceStickApp:
         self._status_action.setText(f"已连接: {device_name}")
         self._tray.setToolTip(f"Voice Cube — {device_name}")
         self._floatball.set_connected(True)
+        # 持久化上次连接的设备，重启后可直接重连
+        self._config.last_connected_address = self._ble._last_address
+        self._config.last_connected_name = self._ble._device_name
+        self._config.save()
 
     def _on_ble_disconnected(self):
         if self._coord_on_disconnected:
@@ -286,9 +292,12 @@ class VoiceStickApp:
 
 
     async def _auto_reconnect(self):
-        """断连后自动直连（不扫描，省 3 秒）"""
-        if self._ble._last_address:
-            await self._ble.connect(self._ble._last_address, self._ble._device_name)
+        """断连后立即直连（不扫描，省 3 秒），兼用持久化的地址支持重启后直连。
+        设备重启场景由直连 8s 超时后的扫描回退覆盖（其自带等待即"等设备重启完成"）。"""
+        addr = self._ble._last_address or self._config.last_connected_address
+        name = self._ble._device_name or self._config.last_connected_name
+        if addr:
+            await self._ble.connect(addr, name, timeout=8.0)
             if self._ble.is_connected:
                 return
         # 直连失败，回退到扫描
@@ -303,6 +312,7 @@ class VoiceStickApp:
         for attempt in range(retries):
             if self._ble.is_connected:
                 return
+            await asyncio.sleep(1)  # 每次尝试前等设备就绪(广播间隔已加快,1s 足够)
             devices = await self._ble.scan(3.0 if attempt == 0 else 5.0)
             for d in devices:
                 name = d.get("name", "") or ""

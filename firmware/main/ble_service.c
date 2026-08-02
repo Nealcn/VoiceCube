@@ -154,10 +154,11 @@ static void start_advertising(void)
     memset(&adv_params, 0, sizeof(adv_params));
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    // 300-400ms interval (units of 0.625ms) instead of the NimBLE default
-    // (~100ms) — slower advertising cuts radio current while unconnected
-    adv_params.itvl_min = 480;
-    adv_params.itvl_max = 640;
+    // Fast advertising (~100ms, units of 0.625ms): USB-powered, so the
+    // radio-current saving of a slow interval isn't worth the slower
+    // discovery/reconnect when the desktop falls back to scanning.
+    adv_params.itvl_min = 160;
+    adv_params.itvl_max = 200;
 
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
                            &adv_params, ble_gap_event_cb, NULL);
@@ -179,14 +180,16 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             ESP_LOGI(TAG, "connected, handle=%d", s_conn_handle);
             if (s_connect_cb) s_connect_cb(true);
 
-            // Request connection parameters with 20s supervision timeout
-            // (default is ~2s, too short for audio streaming under load).
-            // Units: interval=1.25ms, supervision_timeout=10ms
+            // Request connection parameters with 8s supervision timeout:
+            // long enough for audio streaming under load, short enough that
+            // a silently vanished desktop is noticed quickly (faster
+            // re-advertising → faster reconnect). Units: interval=1.25ms,
+            // supervision_timeout=10ms
             struct ble_gap_upd_params params = {
                 .itvl_min = 12,
                 .itvl_max = 24,
                 .latency = 0,
-                .supervision_timeout = 2000,  // 2000 * 10ms = 20s
+                .supervision_timeout = 800,  // 800 * 10ms = 8s
                 .min_ce_len = 0,
                 .max_ce_len = 0,
             };
@@ -401,7 +404,7 @@ void ble_service_update_conn_params(uint16_t itvl_min, uint16_t itvl_max,
         .itvl_min = itvl_min,
         .itvl_max = itvl_max,
         .latency = latency,
-        .supervision_timeout = 2000,  // 2000 * 10ms = 20s
+        .supervision_timeout = 800,  // 800 * 10ms = 8s
         .min_ce_len = 0,
         .max_ce_len = 0,
     };

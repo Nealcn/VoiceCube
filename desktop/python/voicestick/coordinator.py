@@ -106,6 +106,11 @@ class Coordinator:
         if self.on_device_connected:
             self.on_device_connected(self._ble.device_name)
         self._start_keepalive()
+        # 立即发一次 ping 确认双向链路(不等 20s 保活),同时让设备端日志可观测
+        try:
+            asyncio.create_task(self._ble.send_control(b'{"event":"ping"}'))
+        except Exception:
+            pass
 
     def _on_ble_disconnected(self):
         self._recording = False

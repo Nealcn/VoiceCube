@@ -67,8 +67,9 @@ class BleClient:
         logger.info("BLE扫描完成: 发现 %d 个设备", len(devices))
         return devices
 
-    async def connect(self, address: str, name: str = ""):
-        """连接 BLE 设备"""
+    async def connect(self, address: str, name: str = "", timeout: float = 15.0):
+        """连接 BLE 设备。timeout: 配对/手动连接用默认 15s;自动重连传 8s,
+        避免设备正在重启时直连挂满 15 秒才进扫描回退。"""
         if self.is_connected:
             logger.info("BLE 已连接，跳过重复连接: %s", self._device_name)
             return
@@ -85,7 +86,7 @@ class BleClient:
         self._client = BleakClient(address, disconnected_callback=_disconnect_callback)
 
         try:
-            await self._client.connect(timeout=15.0)
+            await self._client.connect(timeout=timeout)
             logger.info("BLE 已连接: %s (%s)", self._device_name, address)
         except Exception as e:
             logger.error("BLE 连接失败: %s", e)
