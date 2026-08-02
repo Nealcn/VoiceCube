@@ -392,6 +392,23 @@ static void on_button_event(button_event_t event, uint32_t duration_ms)
     }
 }
 
+// Match "state": <value> in the control JSON, tolerating whitespace around
+// the colon. The desktop sends json.dumps output like
+// {"event": "ui_state", "state": "ready"} — a plain strstr on
+// "\"state\":\"ready\"" never matches that (latent until WAITING_ASR existed).
+static bool json_state_is(const char *json, const char *state)
+{
+    const char *p = strstr(json, "\"state\"");
+    if (!p) return false;
+    p += sizeof("\"state\"") - 1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p++ != ':') return false;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p++ != '"') return false;
+    size_t n = strlen(state);
+    return strncmp(p, state, n) == 0 && p[n] == '"';
+}
+
 // ---- BLE control callback ----
 static void on_ble_control(const char *json)
 {
@@ -407,20 +424,20 @@ static void on_ble_control(const char *json)
     // Format: {"event":"ui_state","state":"ready","text":"..."}
     // We use this to know when ASR completes
     if (strstr(json, "ui_state")) {
-        if (strstr(json, "\"state\":\"ready\"")) {
+        if (json_state_is(json, "ready")) {
             stop_asr_timeout();
             if (s_state == APP_STATE_WAITING_ASR || s_state == APP_STATE_COMPLETE) {
                 set_state(APP_STATE_IDLE);
                 display_set_state(DISP_STATE_IDLE);
             }
-        } else if (strstr(json, "\"state\":\"pending_confirmation\"")) {
+        } else if (json_state_is(json, "pending_confirmation")) {
             stop_asr_timeout();
             // ASR result received and ready to paste
             if (s_state == APP_STATE_WAITING_ASR) {
                 set_state(APP_STATE_COMPLETE);
                 display_set_state(DISP_STATE_CONFIRMED);
             }
-        } else if (strstr(json, "\"state\":\"error\"")) {
+        } else if (json_state_is(json, "error")) {
             stop_asr_timeout();
             display_set_state(DISP_STATE_ERROR);
             // Return to idle after a moment

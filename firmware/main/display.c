@@ -353,7 +353,7 @@ static void draw_text_centered(int cx, int y, const char *s, uint16_t color) {
     }
 }
 
-// ---- Static background per state (rendered once per scene) ----
+// ---- Background ----
 static void ensure_bg(disp_state_t s)
 {
     if (s_bg_state == s) return;
@@ -381,9 +381,18 @@ static void ensure_bg(disp_state_t s)
 }
 
 // ---- Scenes ----
+// Every scene repaints the background each frame: with a cached background,
+// moving elements (wave rings, EQ bars, orbit dots, changing digits/labels
+// like 就绪 ↔ 未连接) leave visible residue on screen.
+static void bg_force(disp_state_t s)
+{
+    s_bg_state = (disp_state_t)0xFF;
+    ensure_bg(s);
+}
+
 static void scene_idle(void)
 {
-    ensure_bg(DISP_STATE_IDLE);
+    bg_force(DISP_STATE_IDLE);
     int cx = 64, cy = 50;
     // record button: outer ring + disc + subtle inner bevel
     circle_aa(cx, cy, 24.0f, C_BTN_RING, false, 1.0f);
@@ -419,7 +428,7 @@ static void update_eq(int64_t t_ms)
 
 static void scene_rec(int64_t t_ms)
 {
-    ensure_bg(DISP_STATE_RECORDING);
+    bg_force(DISP_STATE_RECORDING);
     int cx = 56, cy = 46;
     // 3 expanding wave rings, 400ms apart, 1200ms period
     for (int i = 0; i < 3; i++) {
@@ -445,7 +454,7 @@ static void scene_rec(int64_t t_ms)
 
 static void scene_think(int64_t t_ms)
 {
-    ensure_bg(DISP_STATE_THINKING);
+    bg_force(DISP_STATE_THINKING);
     mic_aa(64, 50, 44.0f, C_DARK_TEXT);
     // 6 dots orbiting smoothly (float phase, no stepping)
     float base = (float)t_ms * 0.0022f;
@@ -481,7 +490,7 @@ static float pop_scale(int64_t t_ms)
 
 static void scene_confirm(int64_t t_ms)
 {
-    ensure_bg(DISP_STATE_CONFIRMED);
+    bg_force(DISP_STATE_CONFIRMED);
     float p = (float)(t_ms - s_state_since_ms) / 800.0f;
     if (p > 1.0f) p = 1.0f;
     ring_aa(64, 54, 14.0f + p * 24.0f, C_WHITE, (1.0f - p) * 0.45f, 2.0f);
@@ -494,7 +503,7 @@ static void scene_confirm(int64_t t_ms)
 
 static void scene_cancel(int64_t t_ms)
 {
-    ensure_bg(DISP_STATE_CANCELLED);
+    bg_force(DISP_STATE_CANCELLED);
     float s = pop_scale(t_ms);
     int cx = 64, cy = 54;
     line_aa((int)(cx - 20*s), (int)(cy - 20*s), (int)(cx + 20*s), (int)(cy + 20*s), 3.5f, C_WHITE);
@@ -504,7 +513,7 @@ static void scene_cancel(int64_t t_ms)
 
 static void scene_error(int64_t t_ms)
 {
-    ensure_bg(DISP_STATE_ERROR);
+    bg_force(DISP_STATE_ERROR);
     int phase = (int)((t_ms - s_state_since_ms) / 200) % 2;
     if (phase) {
         // dark overlay
