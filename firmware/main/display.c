@@ -446,10 +446,15 @@ static void scene_rec(int64_t t_ms)
     }
     // labels
     draw_text_centered(64, 80, "录音中", C_WHITE);
-    char buf[16];
-    int secs = (int)((t_ms - s_state_since_ms) / 1000);
-    snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
-    draw_text_centered(64, 99, buf, C_WHITE);
+    if (s_ble_connected) {
+        char buf[16];
+        int secs = (int)((t_ms - s_state_since_ms) / 1000);
+        snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
+        draw_text_centered(64, 99, buf, C_WHITE);
+    } else {
+        // recording without a client — make it obvious the audio goes nowhere
+        draw_text_centered(64, 99, "未连接", C_WHITE);
+    }
 }
 
 static void scene_think(int64_t t_ms)

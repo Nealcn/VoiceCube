@@ -322,11 +322,18 @@ static void stop_recording(void)
     send_button_up("primary", duration_ms, session);
     vTaskDelay(1);
 
-    // Wait for the desktop's ASR result: yellow "识别中" screen until
-    // pending_confirmation (green "已复制") / ready (blue) / timeout (blue).
-    set_state(APP_STATE_WAITING_ASR);
-    display_set_state(DISP_STATE_THINKING);
-    start_asr_timeout();
+    if (ble_service_is_connected()) {
+        // Wait for the desktop's ASR result: yellow "识别中" screen until
+        // pending_confirmation (green "已复制") / ready (blue) / timeout (blue).
+        set_state(APP_STATE_WAITING_ASR);
+        display_set_state(DISP_STATE_THINKING);
+        start_asr_timeout();
+    } else {
+        // Not connected — no ASR result can ever come back, so return to
+        // idle immediately instead of lingering on 识别中.
+        set_state(APP_STATE_IDLE);
+        display_set_state(DISP_STATE_IDLE);
+    }
 
     ESP_LOGI(TAG, "recording stopped: session=%u, duration=%u ms", session, duration_ms);
 }
