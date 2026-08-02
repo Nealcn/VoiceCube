@@ -377,12 +377,33 @@ static void on_button_event(button_event_t event, uint32_t duration_ms)
         }
         break;
 
-    case BUTTON_EVENT_DOUBLE_CLICK:
-        cancel_action();
-        break;
-
     case BUTTON_EVENT_LONG_PRESS:
         break;
+
+    default:
+        break;
+    }
+}
+
+// ---- BLE connection callback ----
+// Keeps both sides in sync: when the link drops (desktop closed, radio
+// glitch), abort any recording/pending ASR immediately instead of leaving
+// the device stuck on 录音中/识别中 while the desktop is gone.
+static void on_ble_connect(bool connected)
+{
+    display_set_ble_connected(connected);
+
+    if (!connected) {
+        stop_asr_timeout();
+        if (s_state == APP_STATE_RECORDING) {
+            es8311_mic_stop();
+            s_pcm_count = 0;
+            ESP_LOGI(TAG, "disconnected during recording — aborted");
+        }
+        if (s_state != APP_STATE_IDLE) {
+            set_state(APP_STATE_IDLE);
+            display_set_state(DISP_STATE_IDLE);
+        }
     }
 }
 
@@ -466,7 +487,7 @@ void app_main(void)
         ESP_LOGE(TAG, "BLE init failed: %s, continuing without BLE", esp_err_to_name(ble_err));
     } else {
         ble_service_set_control_callback(on_ble_control);
-        ble_service_set_connect_callback(display_set_ble_connected);
+        ble_service_set_connect_callback(on_ble_connect);
     }
 
     // Create PM lock to prevent light sleep during recording

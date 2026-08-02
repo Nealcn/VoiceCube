@@ -20,8 +20,6 @@ static SemaphoreHandle_t s_sem = NULL;
 static TaskHandle_t s_task = NULL;
 static int64_t s_press_start_us = 0;  // 0 = not pressed
 
-#define DOUBLE_CLICK_WINDOW_MS   300
-
 static void IRAM_ATTR gpio_isr_handler(void *arg)
 {
     (void)arg;
@@ -76,30 +74,10 @@ static void button_task(void *arg)
             s_press_start_us = 0;
             ESP_LOGI(TAG, "PRESS_UP duration=%u ms", duration_ms);
             if (s_cb) s_cb(BUTTON_EVENT_PRESS_UP, duration_ms);
-
-            // Wait for double-click window: 300ms for second press
-            TickType_t start = xTaskGetTickCount();
-            bool double_click = false;
-            while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(DOUBLE_CLICK_WINDOW_MS)) {
-                if (gpio_get_level(BOARD_BUTTON_PIN) == 0) {
-                    // Second press detected within window
-                    vTaskDelay(pdMS_TO_TICKS(50));  // debounce
-                    if (gpio_get_level(BOARD_BUTTON_PIN) == 0) {
-                        double_click = true;
-                        // Wait for release and consume semaphore counts
-                        while (gpio_get_level(BOARD_BUTTON_PIN) == 0) {
-                            vTaskDelay(pdMS_TO_TICKS(10));
-                        }
-                        break;
-                    }
-                }
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-
-            if (double_click) {
-                ESP_LOGI(TAG, "DOUBLE_CLICK");
-                if (s_cb) s_cb(BUTTON_EVENT_DOUBLE_CLICK, 0);
-            }
+            // NOTE: no double-click detection. The 300ms double-click window
+            // swallowed a second press that was actually the start of a new
+            // recording (rapid dictation), leaving the device stuck on 识别中.
+            // Every press is a recording; "cancel" = press while WAITING_ASR.
         }
 
         // Consume any stale semaphore counts
