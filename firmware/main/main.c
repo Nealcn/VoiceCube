@@ -342,6 +342,9 @@ static void on_button_event(button_event_t event, uint32_t duration_ms)
 {
     (void)duration_ms;
 
+    // Any button activity wakes the display (covers LONG_PRESS & no-op paths)
+    display_wake();
+
     // Print init error at first press for visibility
     if (event == BUTTON_EVENT_PRESS_DOWN && s_mic_init_result != ESP_OK) {
         ESP_LOGE(TAG, "MIC init failed at boot: %s", esp_err_to_name(s_mic_init_result));
@@ -374,6 +377,12 @@ static void on_button_event(button_event_t event, uint32_t duration_ms)
 static void on_ble_control(const char *json)
 {
     ESP_LOGI(TAG, "control: %s", json);
+
+    // Real control messages wake the display; keepalive pings don't (the
+    // desktop pings every 20s — otherwise the screen would never dim).
+    if (!strstr(json, "\"ping\"")) {
+        display_wake();
+    }
 
     // Parse JSON for ui_state updates from Windows app
     // Format: {"event":"ui_state","state":"ready","text":"..."}

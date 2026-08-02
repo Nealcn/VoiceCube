@@ -44,6 +44,12 @@ void display_set_ble_connected(bool connected);
 void display_set_brightness(uint8_t percent);
 
 /**
+ * @brief Mark user activity (button / BLE message): resets the backlight
+ * idle timer and wakes the screen if it was dimmed or off.
+ */
+void display_wake(void);
+
+/**
  * @brief Deinitialize
  */
 void display_deinit(void);

@@ -95,7 +95,9 @@ void es8311_mic_read_task(void *arg)
     while (1) {
         if (!s_capturing || !s_codec) {
             was_paused = true;
-            vTaskDelay(pdMS_TO_TICKS(10));
+            // 100ms idle poll: keeps light sleep efficient (10ms would wake
+            // the CPU 100x/s while idle)
+            vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 

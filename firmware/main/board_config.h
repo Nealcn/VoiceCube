@@ -47,3 +47,11 @@
 
 // --- BLE Configuration ---
 #define BOARD_BLE_DEVICE_PREFIX "VC-"        // Voice Cube BLE prefix
+
+// --- Display power management ---
+// Backlight dims after DISPLAY_DIM_DELAY_MS of inactivity and turns off after
+// DISPLAY_OFF_DELAY_MS; any button/BLE/state activity wakes it back up.
+#define DISPLAY_BRIGHTNESS_DEFAULT 31        // % (0-100), wake level
+#define DISPLAY_DIM_BRIGHTNESS     10        // % dimmed level
+#define DISPLAY_DIM_DELAY_MS       30000     // idle before dimming
+#define DISPLAY_OFF_DELAY_MS       60000     // idle before backlight off

@@ -14,9 +14,11 @@
 #include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 
 #include "display.h"
 #include "font.h"
+#include "board_config.h"
 
 static const char *TAG = "display";
 
@@ -42,6 +44,19 @@ static disp_state_t s_state = DISP_STATE_IDLE;
 static bool s_ble_connected = false;
 static TaskHandle_t s_anim = NULL;
 static uint8_t *s_fb = NULL;  // MSB-first byte pairs, DMA-aligned
+
+// ---- Event-driven animation ----
+// EVT_SCENE: state/status changed → render the current scene now.
+// EVT_ACTIVITY: user activity → wake backlight path (SCENE is set alongside).
+#define EVT_SCENE    BIT0
+#define EVT_ACTIVITY BIT1
+static EventGroupHandle_t s_evt = NULL;
+
+// ---- Backlight state machine ----
+typedef enum { BL_FULL, BL_DIM, BL_OFF } bl_level_t;
+static bl_level_t s_bl = BL_FULL;
+static int64_t s_last_activity_ms = 0;
+static uint8_t s_brightness = DISPLAY_BRIGHTNESS_DEFAULT;
 
 // ---- Scene state ----
 static disp_state_t s_bg_state = (disp_state_t)0xFF;  // which state's static bg is in fb
@@ -524,20 +539,63 @@ static void scene_error(int64_t t_ms)
     mark_dirty_full();
 }
 
+// ---- Backlight / screen power ----
+// Non-blocking: must be safe to call from button task and BLE callback context.
+static void bl_wake(void)
+{
+    if (s_bl == BL_OFF) {
+        spi_cmd(0x11);  // SLPOUT — GRAM contents are preserved
+    }
+    if (s_lp5562) display_set_brightness(s_brightness);
+    s_bl = BL_FULL;
+}
+
+static void activity_mark(void)
+{
+    s_last_activity_ms = esp_timer_get_time() / 1000;
+}
+
+// Called from the anim loop (≤250ms cadence); transitions dim → off.
+static void backlight_tick(int64_t t_ms)
+{
+    if (!s_lp5562) return;
+    int64_t idle_ms = t_ms - s_last_activity_ms;
+    if (s_bl == BL_FULL) {
+        if (idle_ms >= DISPLAY_DIM_DELAY_MS) {
+            s_bl = BL_DIM;
+            display_set_brightness(DISPLAY_DIM_BRIGHTNESS);
+        }
+    } else if (s_bl == BL_DIM) {
+        if (idle_ms >= DISPLAY_OFF_DELAY_MS) {
+            s_bl = BL_OFF;
+            display_set_brightness(0);
+            spi_cmd(0x10);  // SLPIN — keep GRAM
+        }
+    }
+}
+
 // ---- Animation ----
+// IDLE renders only on EVT_SCENE (state/BLE changes); otherwise the task
+// sleeps on the event group and wakes ≤250ms for backlight checks — no
+// periodic SPI traffic when idle.
 static void anim(void *p)
 {
     (void)p;
+    int delay_ms = 250;
     for (;;) {
+        TickType_t tmo = pdMS_TO_TICKS(delay_ms);
+        if (tmo > pdMS_TO_TICKS(250)) tmo = pdMS_TO_TICKS(250);
+        EventBits_t evt = xEventGroupWaitBits(s_evt, EVT_SCENE, pdTRUE, pdFALSE, tmo);
+        bool must_render = (evt & EVT_SCENE) != 0;
+
         int64_t t_ms = esp_timer_get_time() / 1000;
         disp_state_t s = s_state;
-        int delay_ms = 100;
+        delay_ms = 250;  // default: idle → only the backlight check wakes us
         dirty_reset();
 
         switch (s) {
         case DISP_STATE_IDLE:
-            scene_idle();
-            delay_ms = 100;  // 10 fps while idle (P2 makes this event-driven)
+            if (must_render) scene_idle();
             break;
 
         case DISP_STATE_RECORDING:
@@ -570,7 +628,7 @@ static void anim(void *p)
         }
 
         if (s_dw > 0) flush_rect(s_dx, s_dy, s_dw, s_dh);
-        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+        backlight_tick(t_ms);
     }
 }
 
@@ -610,7 +668,7 @@ esp_err_t display_init(void)
 
     // Verify backlight is on by re-applying brightness after setup
     if (s_lp5562) {
-        display_set_brightness(31);  // ~31% (same as init value 0x50)
+        display_set_brightness(s_brightness);
     } else {
         ESP_LOGW(TAG, "backlight not available — screen may appear dark");
     }
@@ -627,6 +685,8 @@ esp_err_t display_init(void)
     gpio_set_direction(PIN_DC, GPIO_MODE_OUTPUT);
     gpio_set_direction(PIN_RST, GPIO_MODE_OUTPUT);
 
+    s_evt = xEventGroupCreate();
+
     lcd_init();
 
     // Draw the initial idle scene immediately (before the anim task starts)
@@ -642,6 +702,9 @@ esp_err_t display_init(void)
 void display_set_ble_connected(bool connected)
 {
     s_ble_connected = connected;
+    activity_mark();
+    bl_wake();
+    xEventGroupSetBits(s_evt, EVT_SCENE | EVT_ACTIVITY);
 }
 
 void display_set_state(disp_state_t state)
@@ -650,7 +713,18 @@ void display_set_state(disp_state_t state)
     ESP_LOGI(TAG, "state => %s", state < 6 ? names[state] : "?");
     s_state = state;
     s_state_since_ms = esp_timer_get_time() / 1000;
+    activity_mark();
+    bl_wake();
+    xEventGroupSetBits(s_evt, EVT_SCENE | EVT_ACTIVITY);
 }
+
+void display_wake(void)
+{
+    activity_mark();
+    bl_wake();
+    xEventGroupSetBits(s_evt, EVT_SCENE | EVT_ACTIVITY);
+}
+
 void display_set_brightness(uint8_t p) {
     if (!s_lp5562) return;
     i2c_master_transmit(s_lp5562, (uint8_t[]){0x0E, p>100?255:p*255/100}, 2, 100);
