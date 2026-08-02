@@ -114,6 +114,9 @@ class Coordinator:
 
     def _on_ble_disconnected(self):
         self._recording = False
+        # 清理旧会话残留，防止下次录音的 _stream_finish 引用过期队列
+        self._stream_finished = False
+        self._audio_queue = None
         self._set_status("已断开")
         if self.on_device_disconnected:
             self.on_device_disconnected()

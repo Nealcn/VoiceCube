@@ -261,7 +261,7 @@ class VoiceStickApp:
             self._coord_on_disconnected()
         self._status_action.setText("状态: 已断开（重连中…）")
         self._floatball.set_connected(False)
-        asyncio.run_coroutine_threadsafe(self._auto_reconnect(), self._loop)
+        self._schedule_reconnect()
 
     def _polish_text(self, text: str):
         """同步包装：调用 LLM 润色（通过后台事件循环）"""
@@ -292,17 +292,29 @@ class VoiceStickApp:
 
 
     async def _auto_reconnect(self):
-        """断连后立即直连（不扫描，省 3 秒），兼用持久化的地址支持重启后直连。
-        设备重启场景由直连 8s 超时后的扫描回退覆盖（其自带等待即"等设备重启完成"）。"""
-        addr = self._ble._last_address or self._config.last_connected_address
-        name = self._ble._device_name or self._config.last_connected_name
-        if addr:
-            await self._ble.connect(addr, name, timeout=8.0)
+        """断连后持续自动重连：直连 → 扫描交替，退避 2s→5s→10s，
+        直到连上或应用退出。设备崩溃重启/重启较慢时不再放弃。"""
+        delay = 2.0
+        while not self._ble.is_connected:
+            addr = self._ble._last_address or self._config.last_connected_address
+            name = self._ble._device_name or self._config.last_connected_name
+            if not addr and not self._config.paired_device_ids:
+                return  # 没有可连的设备
+            if addr:
+                await self._ble.connect(addr, name, timeout=8.0)
+            if not self._ble.is_connected and self._config.paired_device_ids:
+                await self._scan_and_connect(retries=1)  # 每轮一次扫描
             if self._ble.is_connected:
                 return
-        # 直连失败，回退到扫描
-        if self._config.paired_device_ids:
-            await self._scan_and_connect()
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 10.0)
+
+    def _schedule_reconnect(self):
+        """启动/复用自动重连任务（防止断连风暴产生多个并发循环）"""
+        if getattr(self, "_reconnect_task", None) and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.run_coroutine_threadsafe(
+            self._auto_reconnect(), self._loop)
 
     async def _scan_and_connect(self, retries=3):
         """扫描并连接第一个已配对设备（扫描不到自动重试）"""
