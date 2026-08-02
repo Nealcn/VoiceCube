@@ -6,7 +6,7 @@ from typing import Optional
 from .protocol import StateEvent, AudioFrame, ui_state_payload
 from .ble import BleClient
 from .asr_client import AsrClient
-from .input_injector import paste_text, type_text_direct
+
 from .llm_translation_client import LLMTranslationClient
 
 logger = logging.getLogger(__name__)
@@ -40,8 +40,7 @@ class Coordinator:
 
         # 配置
         self.paste_on_final = True
-        self.press_enter_after_paste = False
-        self.output_mode = "clipboard"  # "clipboard" | "direct"
+        self.clipboard_callback = None  # 由 app.py 注入，用于在主线程设剪贴板
         self.asr_server_url = "ws://localhost:8080"
 
         # BLE 心跳保活：每 20 秒发一个空控制包防止空闲断连
@@ -68,7 +67,7 @@ class Coordinator:
         async def _ping():
             while self._ble.is_connected:
                 await asyncio.sleep(20)
-                if self._ble.is_connected and not self._recording:
+                if self._ble.is_connected:
                     await self._ble.send_control(b'{"event":"ping"}')
         self._keepalive_task = asyncio.create_task(_ping())
 
@@ -156,7 +155,7 @@ class Coordinator:
         finally:
             if not self._session_ready.is_set():
                 self._recording = False
-                self._audio_queue = None
+                self._audio_queue = None  # 此时不会冲突（_stream_finish 不会被调用）
 
     def _handle_button_up(self, event: StateEvent):
         # button_up = 用户松开按钮，流式录音结束
@@ -177,8 +176,8 @@ class Coordinator:
             logger.info("收到结束帧")
             self._recording = False
             asyncio.create_task(self._stream_finish())
-        else:
-            # 入队等待顺序发送
+        elif not self._stream_finished:
+            # 入队等待顺序发送（流已结束时丢弃，防止发给 ASR 报 duplicate end）
             if self._audio_queue is not None:
                 self._audio_queue.put_nowait(frame.payload)
 
@@ -201,10 +200,12 @@ class Coordinator:
         # 等 ASR 会话就绪（防短按时 _stream_start 尚未完成）
         if hasattr(self, '_session_ready'):
             await asyncio.wait_for(self._session_ready.wait(), timeout=3.0)
-        # 发哨兵等队列消费者结束
-        if self._audio_queue is not None:
-            self._audio_queue.put_nowait(None)
-            self._audio_queue = None
+        # 发哨兵等队列消费者结束（仅当队列未被新录音替换时）
+        q = self._audio_queue
+        if q is not None:
+            q.put_nowait(None)
+            if self._audio_queue is q:  # 防竞态：新录音可能已建新队列
+                self._audio_queue = None
         if self._asr._ws and not self._asr._ws.closed:
             await self._asr.send_audio(b"", is_last=True)
             await self._asr.stop_session()
@@ -239,17 +240,13 @@ class Coordinator:
         # 通知固件：有结果了（pending confirmation）
         await self._ble.send_ui_state("pending_confirmation")
 
-        # 自动粘贴
+        # 自动复制到剪贴板（用户手动 Ctrl+V 粘贴）
         if self.paste_on_final:
-            self._set_status("粘贴中…")
-            if self.output_mode == "direct":
-                ok = await asyncio.to_thread(type_text_direct, content, self.press_enter_after_paste)
+            if self.clipboard_callback:
+                self.clipboard_callback(content)
+                self._set_status("已复制")
             else:
-                ok = await asyncio.to_thread(paste_text, content, self.press_enter_after_paste)
-            if ok:
-                self._set_status("已粘贴")
-            else:
-                self._set_status("粘贴失败")
+                self._set_status("复制失败")
             await asyncio.sleep(1)
             self._set_status("就绪")
 
@@ -258,4 +255,10 @@ class Coordinator:
 
     def _on_asr_error(self, message: str):
         logger.error("ASR 错误: %s", message)
+        self._recording = False  # 防止录音状态卡死导致保活暂停
         self._set_status(f"错误: {message}")
+        # 通知固件出错，设备从「识别中」回到蓝色（否则要等 15s 超时）
+        try:
+            asyncio.create_task(self._ble.send_ui_state("error"))
+        except Exception:
+            pass

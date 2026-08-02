@@ -32,6 +32,10 @@ static const ble_uuid128_t s_chr_control_rx = BLE_UUID128_INIT(
 // ---- State ----
 static bool s_connected = false;
 static uint16_t s_conn_handle = 0xffff;
+static bool s_params_set = false;            // last requested conn params (dedupe)
+static uint16_t s_last_itvl_min = 0;
+static uint16_t s_last_itvl_max = 0;
+static uint16_t s_last_latency = 0;
 static uint16_t s_audio_attr_handle = 0;
 static uint16_t s_state_attr_handle = 0;
 static char s_device_name[20] = {0};
@@ -384,6 +388,15 @@ void ble_service_update_conn_params(uint16_t itvl_min, uint16_t itvl_max,
 {
     if (!s_connected) return;
 
+    // Skip if the same params were already requested: rapid state changes
+    // (and the CONNECT handler's own update) otherwise stack overlapping
+    // connection-parameter negotiations, which fail with BLE_HS_EINVAL and
+    // leave the old (relaxed) params in force during recording.
+    if (s_params_set && s_last_itvl_min == itvl_min &&
+        s_last_itvl_max == itvl_max && s_last_latency == latency) {
+        return;
+    }
+
     struct ble_gap_upd_params params = {
         .itvl_min = itvl_min,
         .itvl_max = itvl_max,
@@ -395,5 +408,10 @@ void ble_service_update_conn_params(uint16_t itvl_min, uint16_t itvl_max,
     int rc = ble_gap_update_params(s_conn_handle, &params);
     if (rc != 0) {
         ESP_LOGW(TAG, "conn params update failed: %d", rc);
+    } else {
+        s_last_itvl_min = itvl_min;
+        s_last_itvl_max = itvl_max;
+        s_last_latency = latency;
+        s_params_set = true;
     }
 }
