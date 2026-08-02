@@ -328,9 +328,11 @@ static void stop_recording(void)
     send_button_up("primary", duration_ms, session);
     vTaskDelay(1);
 
-    // Go directly back to IDLE (blue) — no yellow WAITING_ASR state
-    set_state(APP_STATE_IDLE);
-    display_set_state(DISP_STATE_IDLE);
+    // Wait for the desktop's ASR result: yellow "识别中" screen until
+    // pending_confirmation (green "已复制") / ready (blue) / timeout (blue).
+    set_state(APP_STATE_WAITING_ASR);
+    display_set_state(DISP_STATE_THINKING);
+    start_asr_timeout();
 
     ESP_LOGI(TAG, "recording stopped: session=%u, duration=%u ms", session, duration_ms);
 }
@@ -338,6 +340,7 @@ static void stop_recording(void)
 // ---- Cancel current recording / waiting state ----
 static void cancel_action(void)
 {
+    stop_asr_timeout();
     if (s_state == APP_STATE_RECORDING) {
         es8311_mic_stop();
         s_pcm_count = 0;
@@ -366,6 +369,10 @@ static void on_button_event(button_event_t event, uint32_t duration_ms)
     case BUTTON_EVENT_PRESS_DOWN:
         ESP_LOGI(TAG, "btn down state=%s", state_name(s_state));
         if (s_state == APP_STATE_IDLE || s_state == APP_STATE_ADVERTISING) {
+            start_recording();
+        } else if (s_state == APP_STATE_WAITING_ASR || s_state == APP_STATE_COMPLETE) {
+            // Discard the pending ASR result and record again immediately
+            cancel_action();
             start_recording();
         }
         break;
