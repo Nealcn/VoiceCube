@@ -65,6 +65,18 @@ static esp_err_t s_mic_init_result = ESP_FAIL;
 /* PM lock to prevent CPU freq change / light sleep during recording */
 static esp_pm_lock_handle_t s_pm_lock = NULL;
 
+/*
+ * Serializes PCM buffer + Opus encoder access between the mic read task
+ * (on_pcm_data) and the button task (start/stop/cancel). A fast press
+ * sequence resets the encoder (audio_encoder_reset) while the read task
+ * may be mid-encode — a torn reset crashes Opus (Guru Meditation on rapid
+ * button presses). The mutex makes reset and encode mutually exclusive.
+ */
+static SemaphoreHandle_t s_pcm_mutex = NULL;
+
+static void pcm_lock(void) { if (s_pcm_mutex) xSemaphoreTake(s_pcm_mutex, portMAX_DELAY); }
+static void pcm_unlock(void) { if (s_pcm_mutex) xSemaphoreGive(s_pcm_mutex); }
+
 // Timeout timer for WAITING_ASR state (prevents permanent hang)
 static esp_timer_handle_t s_asr_timeout_timer = NULL;
 #define ASR_TIMEOUT_MS 15000  // 15 seconds
@@ -135,6 +147,10 @@ static void on_pcm_data(const int16_t *data, size_t samples, uint32_t session_id
         return;
     }
 
+    // Mutex: an in-flight encode must never race start/stop/cancel's
+    // buffer reset + encoder reset (rapid presses crashed Opus).
+    pcm_lock();
+
     if (s_pcm_count == 0) {
         ESP_LOGD(TAG, "PCM data arriving: %u samples, session=%u", (unsigned)samples, session_id);
     }
@@ -184,6 +200,7 @@ static void on_pcm_data(const int16_t *data, size_t samples, uint32_t session_id
         }
         s_pcm_count = remaining;
     }
+    pcm_unlock();
 }
 
 // ---- Send end-of-stream frame ----
@@ -232,9 +249,13 @@ static void start_recording(void)
 {
     s_session_id++;
     s_seq = 0;
-    s_pcm_count = 0;
     s_asr_success = false;
     s_rec_start_us = esp_timer_get_time();
+
+    // Buffer reset + encoder reset must be mutually exclusive with an
+    // in-flight encode in on_pcm_data (see s_pcm_mutex).
+    pcm_lock();
+    s_pcm_count = 0;
 
     // Lazily allocate PCM buffer on first use
     if (!s_pcm_buffer) {
@@ -259,6 +280,7 @@ static void start_recording(void)
 
     // Reset Opus encoder for new session
     audio_encoder_reset();
+    pcm_unlock();
 
     // Set display to RED first, then do non-critical work
     set_state(APP_STATE_RECORDING);
@@ -292,7 +314,8 @@ static void stop_recording(void)
 
     vTaskDelay(2);  // yield: let read task stop before we touch PCM buffer
 
-    // Encode any remaining PCM in the buffer
+    // Encode any remaining PCM in the buffer (mutex: never race a reset)
+    pcm_lock();
     if (s_pcm_count > 0 && s_pcm_buffer) {
         size_t frame_samples = audio_encoder_frame_samples();
         // Pad with silence if needed
@@ -311,6 +334,7 @@ static void stop_recording(void)
             }
         }
     }
+    pcm_unlock();
 
     vTaskDelay(1);  // yield before BLE sends
 
@@ -344,7 +368,13 @@ static void cancel_action(void)
     stop_asr_timeout();
     if (s_state == APP_STATE_RECORDING) {
         es8311_mic_stop();
+        pcm_lock();
         s_pcm_count = 0;
+        pcm_unlock();
+        // Keep the PM lock balanced even if this path ever fires mid-recording
+        if (s_pm_lock) {
+            esp_pm_lock_release(s_pm_lock);
+        }
         ESP_LOGI(TAG, "recording cancelled");
     }
 
@@ -499,6 +529,9 @@ void app_main(void)
 
     // Create PM lock to prevent light sleep during recording
     esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "recording", &s_pm_lock);
+
+    // Mutex guarding PCM buffer + Opus encoder (see s_pcm_mutex comment)
+    s_pcm_mutex = xSemaphoreCreateMutex();
 
     // Create ASR timeout timer
     esp_timer_create_args_t timer_args = {

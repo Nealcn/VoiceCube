@@ -50,6 +50,13 @@ static void button_task(void *arg)
         // Wait for ISR to signal a potential press
         xSemaphoreTake(s_sem, portMAX_DELAY);
 
+        // Level-based recovery: an edge that arrived while the task was
+        // busy (previous press callback / debounce) may have been swallowed.
+        // If the button is held, process the press now instead of waiting
+        // for the next falling edge — which never comes while held. No
+        // drain: a stale semaphore count only causes a redundant check.
+        if (gpio_get_level(BOARD_BUTTON_PIN) == 0) {
+
         // Debounce: wait 50ms then re-check
         vTaskDelay(pdMS_TO_TICKS(50));
 
@@ -79,9 +86,7 @@ static void button_task(void *arg)
             // recording (rapid dictation), leaving the device stuck on 识别中.
             // Every press is a recording; "cancel" = press while WAITING_ASR.
         }
-
-        // Consume any stale semaphore counts
-        while (xSemaphoreTake(s_sem, 0) == pdTRUE);
+        }
     }
 }
 
