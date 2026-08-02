@@ -58,6 +58,13 @@ CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 # ---- Sleep ----
 CONFIG_PM_ENABLE=y
 CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y
+# Enter light sleep whenever every task is blocked (P2 removed the idle
+# display spin) and let CPU auto-scale via DFS. ESP32-S3 has no modem-sleep
+# Kconfig; the BT controller wakes from light sleep automatically
+# (SOC_PM_SUPPORT_BT_WAKEUP). Recording holds an ESP_PM_CPU_FREQ_MAX lock,
+# so DFS never throttles Opus encoding. Revert these lines to go back.
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_PM_DFS_INIT_AUTO=y
 
 # ---- Task/Interrupt WDT ----
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=30

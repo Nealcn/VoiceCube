@@ -150,6 +150,10 @@ static void start_advertising(void)
     memset(&adv_params, 0, sizeof(adv_params));
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    // 300-400ms interval (units of 0.625ms) instead of the NimBLE default
+    // (~100ms) — slower advertising cuts radio current while unconnected
+    adv_params.itvl_min = 480;
+    adv_params.itvl_max = 640;
 
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
                            &adv_params, ble_gap_event_cb, NULL);
@@ -373,4 +377,23 @@ bool ble_service_is_connected(void)
 const char *ble_service_device_name(void)
 {
     return s_device_name;
+}
+
+void ble_service_update_conn_params(uint16_t itvl_min, uint16_t itvl_max,
+                                    uint16_t latency)
+{
+    if (!s_connected) return;
+
+    struct ble_gap_upd_params params = {
+        .itvl_min = itvl_min,
+        .itvl_max = itvl_max,
+        .latency = latency,
+        .supervision_timeout = 2000,  // 2000 * 10ms = 20s
+        .min_ce_len = 0,
+        .max_ce_len = 0,
+    };
+    int rc = ble_gap_update_params(s_conn_handle, &params);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "conn params update failed: %d", rc);
+    }
 }

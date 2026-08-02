@@ -61,6 +61,15 @@ esp_err_t ble_service_send_state(const char *json);
 bool ble_service_is_connected(void);
 const char *ble_service_device_name(void);
 
+/**
+ * @brief Request relaxed/fast connection parameters (interval in 1.25ms
+ * units, latency in connection events). Supervision timeout stays 20s.
+ * No-op when not connected; non-zero return kept internal (central may
+ * reject — existing params remain in force).
+ */
+void ble_service_update_conn_params(uint16_t itvl_min, uint16_t itvl_max,
+                                    uint16_t latency);
+
 #ifdef __cplusplus
 }
 #endif

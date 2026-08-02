@@ -120,6 +120,18 @@ static void set_state(app_state_t new_state)
         ESP_LOGI(TAG, "APP state: %s → %s", state_name(s_state), state_name(new_state));
         s_state = new_state;
     }
+
+    // Dynamic BLE connection parameters: fast while streaming audio,
+    // relaxed (longer interval + latency) while idle to save radio power.
+    // Units: interval=1.25ms, latency=connection events. latency 4 × 60ms
+    // << 20s supervision timeout, so no disconnect risk (see README pitfall #17).
+    if (ble_service_is_connected()) {
+        if (new_state == APP_STATE_RECORDING) {
+            ble_service_update_conn_params(12, 24, 0);   // 15-30ms, no latency
+        } else {
+            ble_service_update_conn_params(24, 48, 4);   // 30-60ms, latency 4
+        }
+    }
 }
 
 // ---- PCM accumulation (callback from ES8311 mic) ----
