@@ -7,6 +7,8 @@ from dataclasses import dataclass, field, asdict
 @dataclass
 class AppConfig:
     paired_device_ids: list[str] = field(default_factory=list)
+    last_connected_address: str = ""
+    last_connected_name: str = ""
     asr_server_url: str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
     asr_api_key: str = ""
     language: str = "zh-CN"

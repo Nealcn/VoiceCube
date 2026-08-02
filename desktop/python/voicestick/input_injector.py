@@ -45,6 +45,11 @@ def _set_clipboard_text(text: str) -> bool:
         user32.CloseClipboard()
 
 
+def copy_to_clipboard(text: str) -> bool:
+    """仅复制到剪贴板，不粘贴"""
+    return _set_clipboard_text(text)
+
+
 def _get_clipboard_text() -> str:
     """读取当前剪贴板"""
     if not _open_clipboard():
