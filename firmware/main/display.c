@@ -62,23 +62,17 @@ static uint8_t s_brightness = DISPLAY_BRIGHTNESS_DEFAULT;
 static disp_state_t s_bg_state = (disp_state_t)0xFF;  // which state's static bg is in fb
 static int64_t s_state_since_ms = 0;                   // wall time of last state change
 
-// ---- Dirty region (flushed once per frame) ----
-static int s_dx, s_dy, s_dw, s_dh;
-static void dirty_reset(void) { s_dw = 0; }
-static void mark_dirty_full(void) { s_dx = 0; s_dy = 0; s_dw = W; s_dh = H; }
-static void mark_dirty(int x, int y, int w, int h)
-{
-    if (w <= 0 || h <= 0) return;
-    if (s_dw == 0) {
-        s_dx = x; s_dy = y; s_dw = w; s_dh = h;
-        return;
-    }
-    int x0 = s_dx < x ? s_dx : x;
-    int y0 = s_dy < y ? s_dy : y;
-    int x1 = (s_dx + s_dw) > (x + w) ? (s_dx + s_dw) : (x + w);
-    int y1 = (s_dy + s_dh) > (y + h) ? (s_dy + s_dh) : (y + h);
-    s_dx = x0; s_dy = y0; s_dw = x1 - x0; s_dh = y1 - y0;
-}
+// ---- Forward declarations ----
+static void px(int x, int y, uint16_t c);
+static void blend_px(int x, int y, uint16_t fg, int a);
+static void rect(int x, int y, int w, int h, uint16_t c);
+static void circle_aa(int cx, int cy, float r, uint16_t c, bool fill, float alpha);
+static void ring_aa(int cx, int cy, float r, uint16_t c, float alpha, float width);
+static void line_aa(int x0, int y0, int x1, int y1, float w, uint16_t c);
+static void round_rect_aa(int x0, int y0, int x1, int y1, float r, uint16_t c);
+static void draw_text_centered(int cx, int y, const char *s, uint16_t color);
+static void flush(void);
+static void clear_screen(void);
 
 // ---- SPI with DC callback ----
 static void spi_pre_cb(spi_transaction_t *t) {
@@ -165,17 +159,6 @@ static const uint16_t C_DOT_GREEN   = RGB565(64,255,130);   // BLE connected dot
 static const uint16_t C_DOT_GRAY    = RGB565(96,98,104);    // BLE disconnected dot
 static const uint16_t C_EQ_ALT      = RGB565(238,206,206);  // alternating EQ bar
 
-// ---- Forward declarations ----
-static void px(int x, int y, uint16_t c);
-static void blend_px(int x, int y, uint16_t fg, int a);
-static void rect(int x, int y, int w, int h, uint16_t c);
-static void circle_aa(int cx, int cy, float r, uint16_t c, bool fill, float alpha);
-static void ring_aa(int cx, int cy, float r, uint16_t c, float alpha, float width);
-static void line_aa(int x0, int y0, int x1, int y1, float w, uint16_t c);
-static void round_rect_aa(int x0, int y0, int x1, int y1, float r, uint16_t c);
-static void draw_text_centered(int cx, int y, const char *s, uint16_t color);
-static void flush_rect(int x, int y, int w, int h);
-
 // ---- Gradient ----
 static uint16_t s_grad_lut[256];  // precomputed radial falloff, index 0=center
 
@@ -218,12 +201,12 @@ static void bg_radial(int cx, int cy, uint16_t c0, uint16_t c1)
     }
 }
 
+// ---- Drawing primitives ----
 static void clear_screen(void)
 {
     memset(s_fb, 0, W * H * 2);
 }
 
-// ---- Drawing primitives ----
 static void px(int x, int y, uint16_t c) {
     if (x<0||x>=W||y<0||y>=H) return;
     int i = (y*W+x)*2;
@@ -395,7 +378,6 @@ static void ensure_bg(disp_state_t s)
         bg_radial(64, 48, RGB565(150,22,24), RGB565(56,8,10));
         break;
     }
-    mark_dirty_full();
 }
 
 // ---- Scenes ----
@@ -415,7 +397,6 @@ static void scene_idle(void)
         circle_aa(120, 8, 2.5f, C_DOT_GRAY, true, 1.0f);
     }
     draw_text_centered(64, 88, s_ble_connected ? "就绪" : "未连接", C_NEAR_WHITE);
-    mark_dirty(40, 2, 86, 102);  // button + dot + text union
 }
 
 // EQ bar envelope followers (attack fast / decay slow — no random jumps)
@@ -460,7 +441,6 @@ static void scene_rec(int64_t t_ms)
     int secs = (int)((t_ms - s_state_since_ms) / 1000);
     snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
     draw_text_centered(64, 99, buf, C_WHITE);
-    mark_dirty(14, 4, 113, 111);
 }
 
 static void scene_think(int64_t t_ms)
@@ -484,7 +464,6 @@ static void scene_think(int64_t t_ms)
         if (al > 0.0f) circle_aa(sx, sy, 2.0f, C_DARK_TEXT, true, al);
     }
     draw_text_centered(64, 86, "识别中", C_DARK_TEXT);
-    mark_dirty(31, 17, 66, 85);
 }
 
 // scale-in helper: ease-out over first 375ms of an 800ms one-shot
@@ -511,7 +490,6 @@ static void scene_confirm(int64_t t_ms)
     line_aa((int)(cx - 22*s), (int)(cy + 2*s), (int)(cx - 10*s), (int)(cy + 14*s), 3.5f, C_WHITE);
     line_aa((int)(cx - 10*s), (int)(cy + 14*s), (int)(cx + 22*s), (int)(cy - 14*s), 3.5f, C_WHITE);
     draw_text_centered(64, 88, "已复制", C_WHITE);
-    mark_dirty(26, 16, 76, 88);
 }
 
 static void scene_cancel(int64_t t_ms)
@@ -522,7 +500,6 @@ static void scene_cancel(int64_t t_ms)
     line_aa((int)(cx - 20*s), (int)(cy - 20*s), (int)(cx + 20*s), (int)(cy + 20*s), 3.5f, C_WHITE);
     line_aa((int)(cx - 20*s), (int)(cy + 20*s), (int)(cx + 20*s), (int)(cy - 20*s), 3.5f, C_WHITE);
     draw_text_centered(64, 88, "已取消", C_WHITE);
-    mark_dirty(40, 30, 48, 74);
 }
 
 static void scene_error(int64_t t_ms)
@@ -536,15 +513,14 @@ static void scene_error(int64_t t_ms)
     rect(61, 40, 6, 26, C_WHITE);
     circle_aa(64, 74, 3.5f, C_WHITE, true, 1.0f);
     draw_text_centered(64, 90, "出错", C_WHITE);
-    mark_dirty_full();
 }
 
 // ---- Backlight / screen power ----
 // SPI is only ever touched by the anim task. The panel wake command (SLPOUT)
 // is therefore deferred to the anim task, and GRAM writes are held off for
 // the panel wake time after it: flushing during the 120ms wake window
-// corrupts the address/GRAM state and leaves the screen garbled (partial
-// flushes afterwards never repair it).
+// corrupts the address/GRAM state and leaves the screen garbled (subsequent
+// frames never repair it).
 static bool s_lcd_wake_pending = false;
 static int64_t s_lcd_flush_ok_ms = 0;
 
@@ -586,6 +562,8 @@ static void backlight_tick(int64_t t_ms)
 // IDLE renders only on EVT_SCENE (state/BLE changes); otherwise the task
 // sleeps on the event group and wakes ≤250ms for backlight checks — no
 // periodic SPI traffic when idle.
+// NOTE: always full-screen flush. Partial CASET/RASET windows were found to
+// corrupt this GC9107 panel's GRAM (garbled screen that survives re-flush).
 static void anim(void *p)
 {
     (void)p;
@@ -610,68 +588,64 @@ static void anim(void *p)
 
         disp_state_t s = s_state;
         delay_ms = 250;  // default: idle → only the backlight check wakes us
-        dirty_reset();
 
         switch (s) {
         case DISP_STATE_IDLE:
-            if (must_render) scene_idle();
+            if (must_render) { scene_idle(); flush(); }
             break;
 
         case DISP_STATE_RECORDING:
-            scene_rec(t_ms);
+            scene_rec(t_ms); flush();
             delay_ms = 50;   // ~20 fps
             break;
 
         case DISP_STATE_THINKING:
-            scene_think(t_ms);
+            scene_think(t_ms); flush();
             delay_ms = 50;   // ~20 fps
             break;
 
         case DISP_STATE_CONFIRMED:
-            scene_confirm(t_ms);
+            scene_confirm(t_ms); flush();
             delay_ms = 33;
             if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
             break;
 
         case DISP_STATE_CANCELLED:
-            scene_cancel(t_ms);
+            scene_cancel(t_ms); flush();
             delay_ms = 33;
             if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
             break;
 
         case DISP_STATE_ERROR:
-            scene_error(t_ms);
+            scene_error(t_ms); flush();
             delay_ms = 33;
             if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
             break;
         }
 
-        if (s_dw > 0) flush_rect(s_dx, s_dy, s_dw, s_dh);
         backlight_tick(t_ms);
     }
 }
 
-// ---- Partial flush (only the dirty region is pushed over SPI) ----
-static void flush_rect(int x, int y, int w, int h)
+// ---- Full-screen flush (GC9107 partial windows are unreliable — see anim) ----
+static void flush(void)
 {
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > W) w = W - x;
-    if (y + h > H) h = H - y;
-    if (w <= 0 || h <= 0) return;
-
     spi_device_acquire_bus(s_spi, portMAX_DELAY);
+
+    // CASET: full visible width
     spi_cmd_hold(0x2A, true);
-    spi_data_hold((uint8_t[]){0x00, (uint8_t)x, 0x00, (uint8_t)(x + w - 1)}, 4, true);
+    spi_data_hold((uint8_t[]){0x00,0x00,0x00,0x7F}, 4, true);
+    // RASET: GC9107 has 160 rows of internal RAM; visible 128 rows
+    // start at offset 32. Write to rows 32..159.
     spi_cmd_hold(0x2B, true);
-    spi_data_hold((uint8_t[]){0x00, (uint8_t)(LCD_ROW_OFFSET + y),
-                               0x00, (uint8_t)(LCD_ROW_OFFSET + y + h - 1)}, 4, true);
+    spi_data_hold((uint8_t[]){0x00,LCD_ROW_OFFSET,0x00,LCD_ROW_OFFSET+H-1}, 4, true);
     spi_cmd_hold(0x2C, true);
-    spi_data_hold(s_fb + (y * W + x) * 2, w * h * 2, false);
+
+    // Pixel data in one burst, CS de-asserted after last byte
+    spi_data_hold(s_fb, W * H * 2, false);
+
     spi_device_release_bus(s_spi);
 }
-
-static void flush(void) { flush_rect(0, 0, W, H); }
 
 // ---- API ----
 esp_err_t display_init(void)
