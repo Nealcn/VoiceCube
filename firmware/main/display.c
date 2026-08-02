@@ -456,7 +456,7 @@ static void scene_rec(int64_t t_ms)
     }
     // labels
     draw_text_centered(64, 80, "录音中", C_WHITE);
-    char buf[8];
+    char buf[16];
     int secs = (int)((t_ms - s_state_since_ms) / 1000);
     snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
     draw_text_centered(64, 99, buf, C_WHITE);

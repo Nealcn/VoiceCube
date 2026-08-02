@@ -7,6 +7,11 @@ extern "C" {
 #endif
 
 /**
+ * @brief Glyph cell height in px (all glyphs share this; ASCII is narrower).
+ */
+#define FONT_GLYPH_H 16
+
+/**
  * @brief Bitmap glyph (1bpp, rows MSB-first, (w+7)/8 bytes per row).
  * Data lives in generated font_data.h.
  */

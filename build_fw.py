@@ -45,7 +45,7 @@ env['PATH'] = ';'.join(existing_paths) + ';' + env.get('PATH', '')
 # Use IDF Python environment's interpreter
 idf_python = os.path.join(python_env_dir, 'python.exe')
 
-firmware_dir = r'D:\WAN\yuyinzhushou\firmware'
+firmware_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'firmware')
 os.chdir(firmware_dir)
 
 # Clean previous build artifacts
@@ -55,7 +55,7 @@ if os.path.isdir(build_dir):
     # Use system command for Windows robustness
     subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', build_dir], capture_output=True)
 
-log_file = r'D:\WAN\yuyinzhushou\build_log.txt'
+log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'build_log.txt')
 
 def run_step(step_name, args, timeout=300):
     with open(log_file, 'a') as log:
