@@ -540,11 +540,19 @@ static void scene_error(int64_t t_ms)
 }
 
 // ---- Backlight / screen power ----
+// SPI is only ever touched by the anim task. The panel wake command (SLPOUT)
+// is therefore deferred to the anim task, and GRAM writes are held off for
+// the panel wake time after it: flushing during the 120ms wake window
+// corrupts the address/GRAM state and leaves the screen garbled (partial
+// flushes afterwards never repair it).
+static bool s_lcd_wake_pending = false;
+static int64_t s_lcd_flush_ok_ms = 0;
+
 // Non-blocking: must be safe to call from button task and BLE callback context.
 static void bl_wake(void)
 {
     if (s_bl == BL_OFF) {
-        spi_cmd(0x11);  // SLPOUT — GRAM contents are preserved
+        s_lcd_wake_pending = true;  // 0x11 is sent by the anim task
     }
     if (s_lp5562) display_set_brightness(s_brightness);
     s_bl = BL_FULL;
@@ -589,6 +597,17 @@ static void anim(void *p)
         bool must_render = (evt & EVT_SCENE) != 0;
 
         int64_t t_ms = esp_timer_get_time() / 1000;
+
+        // Wake the panel from the anim task (the only SPI owner) and hold
+        // off rendering until it is fully awake.
+        if (s_lcd_wake_pending) {
+            s_lcd_wake_pending = false;
+            spi_cmd(0x11);              // SLPOUT — GRAM contents are preserved
+            s_lcd_flush_ok_ms = t_ms + 120;
+            delay_ms = 120;             // next iteration renders the fresh scene
+            continue;                   // (EVT_SCENE is already set by the wake)
+        }
+
         disp_state_t s = s_state;
         delay_ms = 250;  // default: idle → only the backlight check wakes us
         dirty_reset();
