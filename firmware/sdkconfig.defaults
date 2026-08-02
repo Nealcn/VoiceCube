@@ -66,7 +66,9 @@ CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y
 # engages automatically if that ever changes; actual idle savings come from
 # the display idle stop + backlight timeout (P2) and the relaxed BLE params.
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
-CONFIG_PM_DFS_INIT_AUTO=y
+# DFS disabled: it drops the APB clock when idle, which disturbs the
+# ES8311's BCLK-derived clocks (silent mic — AUDLVL avg=0). CPU stays 240MHz.
+# CONFIG_PM_DFS_INIT_AUTO=y
 
 # ---- Task/Interrupt WDT ----
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
