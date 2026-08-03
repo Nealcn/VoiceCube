@@ -43,7 +43,7 @@ cmd = [
 
 print("Running PyInstaller...")
 subprocess.check_call(cmd)
-print(f"\n✅ Executable built: {os.path.join(DIST_DIR, APP_NAME, f'{APP_NAME}.exe')}")
+print(f"\n[OK] Executable built: {os.path.join(DIST_DIR, APP_NAME, f'{APP_NAME}.exe')}")
 print(f"   Size: {os.path.getsize(os.path.join(DIST_DIR, APP_NAME, f'{APP_NAME}.exe')) / 1024 / 1024:.1f} MB")
 
 # Check if makensis is available
@@ -55,7 +55,7 @@ if nsis:
         subprocess.check_call([nsis, nsis_script])
         installer = os.path.join(DIST_DIR, f"{APP_NAME}_Setup.exe")
         if os.path.exists(installer):
-            print(f"✅ Installer built: {installer}")
+            print(f"[OK] Installer built: {installer}")
 else:
-    print("\n⚠️ NSIS not found, skipping installer. Install NSIS and run:")
+    print("\n[WARN] NSIS not found, skipping installer. Install NSIS and run:")
     print("   makensis installer.nsi")
