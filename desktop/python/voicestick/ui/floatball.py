@@ -105,6 +105,10 @@ class FloatingBallWindow(QWidget):
         self._pos_small()
         self._init_pos()
 
+        # 显示器插拔/分辨率变化时重新钳制，避免球留在已移除的屏幕区域
+        QApplication.instance().screenAdded.connect(self._on_screens_changed)
+        QApplication.instance().screenRemoved.connect(self._on_screens_changed)
+
     # ========== public API (thread-safe) ==========
 
     def set_status(self, s):
@@ -142,6 +146,7 @@ class FloatingBallWindow(QWidget):
 
     def load_pos(self, x, y):
         self._saved_x, self._saved_y = x, y
+        self._init_pos()
 
     def save_pos(self):
         return self.x(), self.y()
@@ -210,7 +215,8 @@ class FloatingBallWindow(QWidget):
         """根据屏幕位置重新布局（四象限自适应）"""
         if not self._has_text:
             return
-        scr = self.screen().availableGeometry()
+        s = self.screen()
+        scr = s.availableGeometry() if s else self._virtual_desktop()
         cx = self.x() + self.width() // 2
         cy = self.y() + self.height() // 2
         right = cx > scr.width() // 2
@@ -280,18 +286,38 @@ class FloatingBallWindow(QWidget):
                     b.show()
 
     def _init_pos(self):
-        if self._saved_x > 0:
+        if self._saved_x != -1:  # -1 表示从未保存过位置
             self.move(self._saved_x, self._saved_y)
         else:
             self.move(50, 50)
         self._clamp()
 
+    def _virtual_desktop(self):
+        """所有屏幕工作区并集（正确处理副屏负坐标）"""
+        desk = QApplication.primaryScreen().availableGeometry()
+        for scr in QApplication.screens():
+            desk = desk.united(scr.availableGeometry())
+        return desk
+
+    def _clamped_pos(self, x, y):
+        """把坐标钳制到虚拟桌面内，保证窗口完整可见"""
+        desk = self._virtual_desktop()
+        x = max(desk.left(), min(x, desk.right() - self.width() + 1))
+        y = max(desk.top(), min(y, desk.bottom() - self.height() + 1))
+        return QPoint(x, y)
+
     def _clamp(self):
-        scr = self.screen().availableGeometry()
-        x = max(scr.left(), min(self.x(), scr.width() - self.width()))
-        y = max(scr.top(), min(self.y(), scr.height() - self.height()))
-        self.move(x, y)
+        p = self._clamped_pos(self.x(), self.y())
+        if p != self.pos():
+            self.move(p)
         self.position_changed.emit()
+
+    def _on_screens_changed(self, *args):
+        """显示器插拔/分辨率变化：把悬浮球拉回当前可见区域"""
+        self._clamp()
+        if self._has_text:
+            self._relayout()
+            self._clamp()
 
     # ========== events (drag on main ball only) ==========
 
@@ -305,7 +331,8 @@ class FloatingBallWindow(QWidget):
             return
         delta = e.globalPos() - self._drag_pt
         if delta.manhattanLength() > CLICK:
-            self.move(self.pos() + delta)
+            target = self.pos() + delta
+            self.move(self._clamped_pos(target.x(), target.y()))
             self._drag_pt = e.globalPos()
             # 拖动时实时更新布局（四象限自适应翻转）
             if self._has_text:
@@ -315,9 +342,10 @@ class FloatingBallWindow(QWidget):
         if e.button() == Qt.LeftButton and self._drag:
             self._drag = False
             was_drag = (e.globalPos() - self._drag_pt).manhattanLength() > CLICK
-            if was_drag and self._has_text:
+            if was_drag:
                 self._clamp()
-                self._relayout()
+                if self._has_text:
+                    self._relayout()
 
     # ========== handlers ==========
 
