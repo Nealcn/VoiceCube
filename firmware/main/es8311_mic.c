@@ -1,4 +1,5 @@
 #include <string.h>
+#include <math.h>
 #include "esp_log.h"
 #include "esp_check.h"
 #include "freertos/FreeRTOS.h"
@@ -7,6 +8,7 @@
 #include "es8311_mic.h"
 #include "board_config.h"
 #include "es8311_audio.h"
+#include "display.h"
 
 static const char *TAG = "es8311_mic";
 
@@ -132,11 +134,17 @@ void es8311_mic_read_task(void *arg)
         if (ns > (size_t)(960 - pcnt)) {
             ns = 960 - pcnt;
         }
+        uint32_t lvl_sum = 0;  /* L1 电平累加（每 960 采样块归一） */
         for (size_t i = 0; i < ns; i++) {
             pcm[pcnt++] = rb->buf[i];
+            lvl_sum += (rb->buf[i] < 0) ? (uint32_t)(-rb->buf[i]) : (uint32_t)rb->buf[i];
             if (pcnt >= 960) {
                 if (s_data_cb) s_data_cb(pcm, 960, s_session_id);
+                /* 真实电平 → 0..255（感知平方根曲线，供 HUD VU/LED 使用） */
+                float f = sqrtf((float)(lvl_sum / 960) * 4.0f);
+                display_set_mic_level((uint8_t)(f > 255.0f ? 255.0f : f));
                 pcnt = 0;
+                lvl_sum = 0;
             }
         }
     }

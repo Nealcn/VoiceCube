@@ -248,6 +248,7 @@ static void send_button_click(const char *button, uint32_t duration_ms, uint32_t
 static void start_recording(void)
 {
     s_session_id++;
+    display_set_session(s_session_id);
     s_seq = 0;
     s_asr_success = false;
     s_rec_start_us = esp_timer_get_time();

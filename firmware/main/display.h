@@ -50,6 +50,17 @@ void display_set_brightness(uint8_t percent);
 void display_wake(void);
 
 /**
+ * @brief Feed real mic level (0..255) for VU visualization.
+ * Called from the ES8311 read task (any BLE state).
+ */
+void display_set_mic_level(uint8_t level);
+
+/**
+ * @brief Set current session id (shown in HUD readouts).
+ */
+void display_set_session(uint32_t session_id);
+
+/**
  * @brief Deinitialize
  */
 void display_deinit(void);

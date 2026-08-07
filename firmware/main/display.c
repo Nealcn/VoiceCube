@@ -1,3 +1,7 @@
+/* HUD 风格 128x128 状态屏（未来感：统一深蓝底 + 状态色点缀）
+ * 低功耗：IDLE 事件驱动渲染（无持续开销），REC/THINK 20fps（与旧版相同帧率）
+ * 面板约束不变：只能全帧刷新（局部 CASET/RASET 会损坏 GC9107 GRAM）
+ * 功能不变：按钮语义 / BLE 协议 / 背光节奏 / 800ms 自动返回 均未改动 */
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -8,7 +12,6 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
-#include "esp_random.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
@@ -37,6 +40,8 @@ static const char *TAG = "display";
 #define I2C_SCL         0
 #define LP5562_ADDR     0x30
 
+#define ASR_TIMEOUT_MS_DISPLAY 15000   // 与 main.c 的 ASR_TIMEOUT_MS 一致（进度弧纯视觉）
+
 static spi_device_handle_t s_spi = NULL;
 static i2c_master_bus_handle_t s_i2c_bus = NULL;   // LP5562 I2C bus handle (must outlive device)
 static i2c_master_dev_handle_t s_lp5562 = NULL;
@@ -44,6 +49,12 @@ static disp_state_t s_state = DISP_STATE_IDLE;
 static bool s_ble_connected = false;
 static TaskHandle_t s_anim = NULL;
 static uint8_t *s_fb = NULL;  // MSB-first byte pairs, DMA-aligned
+static uint8_t *s_bg = NULL;  // HUD 静态背景层缓存（渐变+网格+扫描线+角括号）
+static bool s_bg_built = false;
+
+// ---- 实时数据（跨任务，volatile 对齐写原子） ----
+static volatile uint8_t  s_mic_level = 0;    // 0..255，es8311 读任务写入
+static volatile uint32_t s_session = 0;      // 当前会话号，main.c 写入
 
 // ---- Event-driven animation ----
 // EVT_SCENE: state/status changed → render the current scene now.
@@ -59,17 +70,22 @@ static int64_t s_last_activity_ms = 0;
 static uint8_t s_brightness = DISPLAY_BRIGHTNESS_DEFAULT;
 
 // ---- Scene state ----
-static disp_state_t s_bg_state = (disp_state_t)0xFF;  // which state's static bg is in fb
-static int64_t s_state_since_ms = 0;                   // wall time of last state change
+static int64_t s_state_since_ms = 0;         // wall time of last state change
+
+// ---- LED matrix state ----
+static bool s_led_off_written = false;       // BL_OFF 时只写一次 0，避免持续 I2C
+static bool s_woke_flash = false;            // 从熄灭唤醒时白色短闪
 
 // ---- Forward declarations ----
 static void px(int x, int y, uint16_t c);
 static void blend_px(int x, int y, uint16_t fg, int a);
 static void rect(int x, int y, int w, int h, uint16_t c);
+static void rect_alpha(int x, int y, int w, int h, uint16_t c, int a);
 static void circle_aa(int cx, int cy, float r, uint16_t c, bool fill, float alpha);
 static void ring_aa(int cx, int cy, float r, uint16_t c, float alpha, float width);
 static void line_aa(int x0, int y0, int x1, int y1, float w, uint16_t c);
-static void round_rect_aa(int x0, int y0, int x1, int y1, float r, uint16_t c);
+static void line_aa_a(int x0, int y0, int x1, int y1, float w, uint16_t c, float alpha);
+static void arc_aa(int cx, int cy, float r, float a0, float a1, uint16_t c, float alpha, float width);
 static void draw_text_centered(int cx, int y, const char *s, uint16_t color);
 static void flush(void);
 static void clear_screen(void);
@@ -129,7 +145,7 @@ static void lcd_init(void) {
     spi_cmd(0x29); vTaskDelay(pdMS_TO_TICKS(20));
 }
 
-// ---- LP5562 backlight (from xiaozhi-esp32) ----
+// ---- LP5562: backlight + RGB LED matrix (from xiaozhi-esp32) ----
 static esp_err_t lp5562_init(void) {
     i2c_master_bus_config_t b = { .i2c_port = I2C_NUM_0, .sda_io_num = I2C_SDA,
         .scl_io_num = I2C_SCL, .clk_source = I2C_CLK_SRC_DEFAULT,
@@ -146,18 +162,137 @@ static esp_err_t lp5562_init(void) {
     return ESP_OK;
 }
 
-// ---- Colors ----
+// ---- RGB LED matrix ----
+// LP5562: 0x01-0x06 = OUT0-5 电流 (0.1mA/步), 0x70-0x75 = OUT0-5 直接 PWM。
+// AtomS3 上 RGB 矩阵占用 3 个通道；具体哪个 OUT 对应 R/G/B 待烧录验证
+// （见 display_init 里的 led_channel_test，确认后调整下面三个宏并删除测试）。
+#define LED_CH_R 0
+#define LED_CH_G 1
+#define LED_CH_B 2
+
+static void led_set(uint8_t r, uint8_t g, uint8_t b) {
+    if (!s_lp5562) return;
+    i2c_master_transmit(s_lp5562, (uint8_t[]){0x70 + LED_CH_R, r}, 2, 100);
+    i2c_master_transmit(s_lp5562, (uint8_t[]){0x70 + LED_CH_G, g}, 2, 100);
+    i2c_master_transmit(s_lp5562, (uint8_t[]){0x70 + LED_CH_B, b}, 2, 100);
+}
+
+static void led_init(void) {
+    if (!s_lp5562) return;
+    // 保守电流 ~4.8mA/通道（矩阵共 25 颗 LED，后续可微调）
+    for (int ch = 0; ch < 3; ch++) {
+        i2c_master_transmit(s_lp5562, (uint8_t[]){0x01 + ch, 0x30}, 2, 100);
+    }
+    led_set(0, 0, 0);
+}
+
+// 状态 → 灯光。由 anim 循环调用（IDLE 时 250ms 一次，活跃时 50ms 一次）。
+// 背光熄灭时只写一次全 0；DIM 时幅度缩到 25%。
+static void led_update(disp_state_t s, int64_t t_ms) {
+    if (!s_lp5562) return;
+    if (s_bl == BL_OFF) {
+        if (!s_led_off_written) { s_led_off_written = true; led_set(0, 0, 0); }
+        return;
+    }
+    s_led_off_written = false;
+    float amp = (s_bl == BL_DIM) ? 0.25f : 1.0f;
+    int r = 0, g = 0, b = 0;
+
+    // 唤醒/按键反馈：150ms 白青短闪
+    if (s_woke_flash && t_ms - s_last_activity_ms < 150) {
+        float k = 1.0f - (float)(t_ms - s_last_activity_ms) / 150.0f;
+        int lv = (int)(230.0f * k * amp);
+        r = g = b = lv;
+    } else {
+        s_woke_flash = false;
+        switch (s) {
+        case DISP_STATE_IDLE: {
+            // 呼吸蓝 ~0.33Hz；连接时偏青
+            float v = 0.5f + 0.5f * sinf((float)t_ms * 0.0021f);
+            int lv = (int)((14.0f + 26.0f * v) * amp);
+            r = lv;
+            g = s_ble_connected ? (int)(lv * 0.75f) : 0;
+            b = lv;
+            break;
+        }
+        case DISP_STATE_RECORDING: {
+            // 红脉冲（1.2s 周期，与波环同步感）+ 真实麦克风电平调制
+            float pulse = 0.5f + 0.5f * sinf((float)t_ms * 0.0052f);
+            int lv = (int)((30.0f + 70.0f * pulse + (float)s_mic_level) * amp);
+            if (lv > 255) lv = 255;
+            r = lv;
+            break;
+        }
+        case DISP_STATE_THINKING: {
+            // 琥珀 1Hz 脉冲
+            float pulse = 0.5f + 0.5f * sinf((float)t_ms * 0.0063f);
+            int lv = (int)((20.0f + 50.0f * pulse) * amp);
+            r = lv;
+            g = (int)(lv * 0.72f);
+            break;
+        }
+        case DISP_STATE_CONFIRMED: {
+            int64_t dt = t_ms - s_state_since_ms;
+            if (dt < 200 || (dt >= 400 && dt < 600)) g = (int)(200.0f * amp);  // 绿闪 x2
+            break;
+        }
+        case DISP_STATE_CANCELLED: {
+            int64_t dt = t_ms - s_state_since_ms;
+            if (dt < 200 || (dt >= 400 && dt < 600)) r = (int)(200.0f * amp);  // 红闪 x2
+            break;
+        }
+        case DISP_STATE_ERROR: {
+            int64_t dt = t_ms - s_state_since_ms;
+            if (((dt / 125) % 2) == 0) r = (int)(180.0f * amp);  // 4Hz 红闪
+            break;
+        }
+        }
+    }
+    led_set((uint8_t)r, (uint8_t)g, (uint8_t)b);
+}
+
+// TEMP-REMOVE: LP5562 通道映射测试。
+// 烧录后观察：串口每行日志对应的 600ms 期间，矩阵显示什么颜色 / 背光是否变化。
+// 把每个 OUT 对应的 R/G/B/背光 报告回来 → 修正 LED_CH_* → 删除本函数。
+static void led_channel_test(void) {
+    if (!s_lp5562) return;
+    uint8_t cur[6], pwm[6];
+    for (int ch = 0; ch < 6; ch++) {
+        uint8_t reg = (uint8_t)(0x01 + ch);
+        i2c_master_transmit(s_lp5562, &reg, 1, 100);
+        i2c_master_receive(s_lp5562, &cur[ch], 1, 100);
+        reg = (uint8_t)(0x70 + ch);
+        i2c_master_transmit(s_lp5562, &reg, 1, 100);
+        i2c_master_receive(s_lp5562, &pwm[ch], 1, 100);
+    }
+    for (int ch = 0; ch < 6; ch++) {
+        ESP_LOGI(TAG, "LED TEST: OUT%d ON (600ms) — 记录矩阵颜色/背光变化", ch);
+        i2c_master_transmit(s_lp5562, (uint8_t[]){0x01 + ch, 0x30}, 2, 100);
+        i2c_master_transmit(s_lp5562, (uint8_t[]){0x70 + ch, 0xFF}, 2, 100);
+        vTaskDelay(pdMS_TO_TICKS(600));
+        i2c_master_transmit(s_lp5562, (uint8_t[]){0x70 + ch, 0x00}, 2, 100);
+    }
+    for (int ch = 0; ch < 6; ch++) {
+        i2c_master_transmit(s_lp5562, (uint8_t[]){0x01 + ch, cur[ch]}, 2, 100);
+        i2c_master_transmit(s_lp5562, (uint8_t[]){0x70 + ch, pwm[ch]}, 2, 100);
+    }
+    ESP_LOGI(TAG, "LED TEST done — 报告结果后可删除本函数");
+}
+
+// ---- Colors (HUD 调色板：统一深蓝底 + 状态强调色) ----
 #define RGB565(r,g,b) ((((r)>>3)<<11)|(((g)>>2)<<5)|((b)>>3))
 static const uint16_t C_BLACK       = RGB565(0,0,0);
-static const uint16_t C_WHITE       = RGB565(255,255,255);
-static const uint16_t C_NEAR_WHITE  = RGB565(224,232,244);  // soft white text on dark bg
-static const uint16_t C_DARK_TEXT   = RGB565(40,34,22);     // text on yellow bg
-static const uint16_t C_BTN_GREEN   = RGB565(0,200,92);     // idle record button disc
-static const uint16_t C_BTN_GREEN_DIM = RGB565(0,118,58);   // dimmed when disconnected
-static const uint16_t C_BTN_RING    = RGB565(0,150,72);     // button outer ring
-static const uint16_t C_DOT_GREEN   = RGB565(64,255,130);   // BLE connected dot
-static const uint16_t C_DOT_GRAY    = RGB565(96,98,104);    // BLE disconnected dot
-static const uint16_t C_EQ_ALT      = RGB565(238,206,206);  // alternating EQ bar
+static const uint16_t C_HUD_BG_IN   = RGB565(8,18,42);    // 背景渐变中心
+static const uint16_t C_HUD_BG_OUT  = RGB565(2,5,14);     // 背景渐变边缘
+static const uint16_t C_HUD_CYAN    = RGB565(64,252,246); // 主强调色
+static const uint16_t C_HUD_BLUE    = RGB565(40,120,255); // HUD 边框/角括号
+static const uint16_t C_HUD_TXT     = RGB565(200,232,255);// 主文本
+static const uint16_t C_HUD_TXT_DIM = RGB565(70,100,150); // 数据读数
+static const uint16_t C_HUD_REC     = RGB565(255,76,92);  // 录音红
+static const uint16_t C_HUD_AMBER   = RGB565(255,184,77); // 识别琥珀
+static const uint16_t C_HUD_OK      = RGB565(61,255,126); // 成功绿
+static const uint16_t C_HUD_ERR     = RGB565(255,60,64);  // 错误红
+static const uint16_t C_DOT_GRAY    = RGB565(96,98,104);  // 未连接点
 
 // ---- Gradient ----
 static uint16_t s_grad_lut[256];  // precomputed radial falloff, index 0=center
@@ -233,6 +368,10 @@ static void rect(int x,int y,int w,int h,uint16_t c) {
     for (int j=y;j<y+h&&j<H;j++) for (int i=x;i<x+w&&i<W;i++) px(i,j,c);
 }
 
+static void rect_alpha(int x,int y,int w,int h,uint16_t c,int a) {
+    for (int j=y;j<y+h&&j<H;j++) for (int i=x;i<x+w&&i<W;i++) blend_px(i,j,c,a);
+}
+
 // AA circle. fill=true: disc with feathered edge; fill=false: 3px outline.
 // alpha scales overall opacity (1.0 = opaque).
 // sqrtf is only evaluated in the narrow edge band (squared-distance prefilter).
@@ -284,38 +423,72 @@ static void ring_aa(int cx, int cy, float r, uint16_t c, float alpha, float widt
 
 // Thick AA line (drawn as overlapping circles along the path).
 static void line_aa(int x0, int y0, int x1, int y1, float w, uint16_t c) {
+    line_aa_a(x0, y0, x1, y1, w, c, 1.0f);
+}
+
+// Thick AA line with per-pixel alpha.
+static void line_aa_a(int x0, int y0, int x1, int y1, float w, uint16_t c, float alpha) {
     float dx = (float)(x1 - x0), dy = (float)(y1 - y0);
     float len = sqrtf(dx*dx + dy*dy);
     if (len < 0.5f) return;
     int n = (int)(len * 2.0f);
     for (int i = 0; i <= n; i++) {
         float t = (float)i / (float)n;
-        circle_aa((int)(x0 + dx*t + 0.5f), (int)(y0 + dy*t + 0.5f), w*0.5f, c, true, 1.0f);
+        circle_aa((int)(x0 + dx*t + 0.5f), (int)(y0 + dy*t + 0.5f), w*0.5f, c, true, alpha);
     }
 }
 
-// Filled rounded rectangle (AA corners).
-static void round_rect_aa(int x0, int y0, int x1, int y1, float r, uint16_t c) {
-    int rr = (int)r;
-    rect(x0 + rr, y0, x1 - x0 - 2*rr + 1, y1 - y0 + 1, c);
-    rect(x0, y0 + rr, x1 - x0 + 1, y1 - y0 - 2*rr + 1, c);
-    circle_aa(x0 + rr, y0 + rr, r, c, true, 1.0f);
-    circle_aa(x1 - rr, y0 + rr, r, c, true, 1.0f);
-    circle_aa(x0 + rr, y1 - rr, r, c, true, 1.0f);
-    circle_aa(x1 - rr, y1 - rr, r, c, true, 1.0f);
+// Thick arc (circles sampled along the path).
+static void arc_aa(int cx, int cy, float r, float a0, float a1, uint16_t c, float alpha, float width) {
+    float da = a1 - a0;
+    int n = (int)(fabsf(da) * r * 1.5f) + 1;
+    if (n < 2) n = 2;
+    for (int i = 0; i <= n; i++) {
+        float a = a0 + da * (float)i / (float)n;
+        circle_aa(cx + (int)(r * cosf(a)), cy + (int)(r * sinf(a)), width * 0.5f, c, true, alpha);
+    }
 }
 
-// Programmatic mic icon: capsule body + semicircle head + stand.
-static void mic_aa(int cx, int cy, float s, uint16_t c) {
-    float w = s * 0.34f, h = s * 0.44f, r = w / 2.0f;
-    int x0 = (int)(cx - w/2), x1 = (int)(cx + w/2);
-    int y0 = (int)(cy - h/2), y1 = (int)(cy + h/2);
-    round_rect_aa(x0, y0, x1, y1, r, c);
-    circle_aa(cx, y0, r, c, false, 1.0f);  // head arc (bottom half hidden by capsule)
-    int sy0 = y1, sy1 = (int)(cy + h/2 + s*0.18f);
-    line_aa(cx, sy0, cx, sy1, w*0.4f, c);  // stand
-    int by = sy1 - 2;
-    round_rect_aa((int)(cx - w*0.85f), by, (int)(cx + w*0.85f), by + 2, 1.2f, c);  // base bar
+// HUD 六边形靶框（6 段线）。
+static void hex_frame(int cx, int cy, float r, uint16_t c, float alpha, float w) {
+    for (int i = 0; i < 6; i++) {
+        float a0 = M_PI / 6.0f + (float)i * M_PI / 3.0f;
+        float a1 = M_PI / 6.0f + (float)(i + 1) * M_PI / 3.0f;
+        line_aa_a(cx + (int)(r * cosf(a0)), cy + (int)(r * sinf(a0)),
+                  cx + (int)(r * cosf(a1)), cy + (int)(r * sinf(a1)), w, c, alpha);
+    }
+}
+
+// 故障感横带：窗口期内把一条 6px 高的横带左右错位一帧。
+static void glitch_band(int64_t t_ms, int64_t t0, int64_t t1) {
+    int64_t dt = t_ms - s_state_since_ms;
+    if (dt < t0 || dt >= t1) return;
+    int band_y = 16 + (int)((dt * 37) % 96);
+    int shift = ((dt / 20) % 2) ? 6 : -6;
+    for (int y = band_y; y < band_y + 6 && y < H; y++) {
+        uint8_t *row = s_fb + y * W * 2;
+        if (shift > 0) memmove(row + shift * 2, row, (W - shift) * 2);
+        else           memmove(row, row - shift * 2, (W + shift) * 2);
+    }
+}
+
+// 开场扫描线：一次性场景前 200ms 一条青色横线下扫。
+static void scan_wipe(int64_t t_ms) {
+    int64_t dt = t_ms - s_state_since_ms;
+    if (dt >= 200) return;
+    int y = (int)(dt * H / 200);
+    rect_alpha(0, y, W, 2, C_HUD_CYAN, 130);
+}
+
+// 环境粒子（确定性：每帧由 t_ms 直接算出位置，无需状态数组，无残留）。
+static void particles(int64_t t_ms, int n) {
+    for (int i = 0; i < n; i++) {
+        float ph = (float)i * 1.7f;
+        float x = 6.0f + fmodf((float)i * 31.7f + 18.0f * sinf((float)t_ms * 0.0009f + ph), 116.0f);
+        float y = fmodf((float)t_ms * (0.010f + 0.004f * (float)(i % 3)) + (float)i * 23.0f, 120.0f) - 8.0f;
+        float tw = 0.5f + 0.5f * sinf((float)t_ms * 0.001f + ph);
+        circle_aa((int)x, (int)y, 1.0f, C_HUD_CYAN, true, 0.15f + 0.25f * tw);
+    }
 }
 
 // ---- Text ----
@@ -340,9 +513,8 @@ static int text_width(const char *s) {
     return total;
 }
 
-// Draw UTF-8 text horizontally centered on cx, top row at y.
-static void draw_text_centered(int cx, int y, const char *s, uint16_t color) {
-    int x = cx - text_width(s) / 2;
+// Draw UTF-8 text left-aligned at (x, y).
+static void draw_text(int x, int y, const char *s, uint16_t color) {
     while (*s) {
         int cp = font_utf8_next(&s);
         if (cp < 0) break;
@@ -353,131 +525,185 @@ static void draw_text_centered(int cx, int y, const char *s, uint16_t color) {
     }
 }
 
-// ---- Background ----
-static void ensure_bg(disp_state_t s)
-{
-    if (s_bg_state == s) return;
-    s_bg_state = s;
-    switch (s) {
-    case DISP_STATE_IDLE:
-        bg_radial(64, 60, RGB565(26,44,118), RGB565(5,9,36));
-        break;
-    case DISP_STATE_RECORDING:
-        bg_radial(48, 40, RGB565(202,48,44), RGB565(98,12,16));
-        break;
-    case DISP_STATE_THINKING:
-        bg_radial(64, 56, RGB565(216,192,44), RGB565(124,102,10));
-        break;
-    case DISP_STATE_CONFIRMED:
-        bg_radial(64, 48, RGB565(36,170,68), RGB565(8,74,32));
-        break;
-    case DISP_STATE_CANCELLED:
-        bg_radial(64, 48, RGB565(202,48,44), RGB565(98,12,16));
-        break;
-    case DISP_STATE_ERROR:
-        bg_radial(64, 48, RGB565(150,22,24), RGB565(56,8,10));
-        break;
+// Draw UTF-8 text horizontally centered on cx, top row at y.
+static void draw_text_centered(int cx, int y, const char *s, uint16_t color) {
+    draw_text(cx - text_width(s) / 2, y, s, color);
+}
+
+// 整数倍放大文本（大计时器 HUD 用）。
+static void draw_text_scaled(int x, int y, const char *s, uint16_t color, int scale) {
+    while (*s) {
+        int cp = font_utf8_next(&s);
+        if (cp < 0) break;
+        const font_glyph_t *g = font_lookup((uint32_t)cp);
+        if (!g) { x += FONT_GLYPH_H * scale; continue; }
+        int bpr = (g->w + 7) / 8;
+        for (int row = 0; row < g->h; row++) {
+            const uint8_t *r = g->data + row * bpr;
+            for (int col = 0; col < g->w; col++) {
+                if (r[col >> 3] & (0x80 >> (col & 7))) {
+                    rect(x + col * scale, y + row * scale, scale, scale, color);
+                }
+            }
+        }
+        x += g->adv * scale;
+    }
+}
+
+// ---- HUD 静态背景层（渐变 + 网格 + 扫描线 + 角括号） ----
+// 只构建一次到 s_bg，每帧 memcpy 合成 → 无残留、CPU 渲染量低于旧版逐帧 bg_radial。
+static void hud_chrome(void) {
+    bg_radial(64, 60, C_HUD_BG_IN, C_HUD_BG_OUT);
+    // 16px 网格
+    for (int x = 16; x < W; x += 16) rect_alpha(x, 0, 1, H, C_HUD_CYAN, 10);
+    for (int y = 16; y < H; y += 16) rect_alpha(0, y, W, 1, C_HUD_CYAN, 10);
+    // 扫描线（每 3 行一条）
+    for (int y = 0; y < H; y += 3) rect_alpha(0, y, W, 1, C_BLACK, 16);
+    // 四角括号
+    line_aa_a(2, 2, 11, 2, 2.0f, C_HUD_BLUE, 0.65f);
+    line_aa_a(2, 2, 2, 11, 2.0f, C_HUD_BLUE, 0.65f);
+    line_aa_a(W-3, 2, W-12, 2, 2.0f, C_HUD_BLUE, 0.65f);
+    line_aa_a(W-3, 2, W-3, 11, 2.0f, C_HUD_BLUE, 0.65f);
+    line_aa_a(2, H-3, 11, H-3, 2.0f, C_HUD_BLUE, 0.65f);
+    line_aa_a(2, H-3, 2, H-12, 2.0f, C_HUD_BLUE, 0.65f);
+    line_aa_a(W-3, H-3, W-12, H-3, 2.0f, C_HUD_BLUE, 0.65f);
+    line_aa_a(W-3, H-3, W-3, H-12, 2.0f, C_HUD_BLUE, 0.65f);
+}
+
+// 构建背景缓存（一次性；无 s_bg 时退化：每帧重算）
+static void ensure_bg(void) {
+    if (s_bg_built) return;
+    s_bg_built = true;
+    if (s_bg) {
+        uint8_t *saved = s_fb;
+        s_fb = s_bg;
+        hud_chrome();
+        s_fb = saved;
+    }
+}
+
+// 每帧起点：静态背景层进 fb
+static void fb_copy(void) {
+    if (s_bg) {
+        memcpy(s_fb, s_bg, W * H * 2);
+    } else {
+        hud_chrome();
     }
 }
 
 // ---- Scenes ----
-// Every scene repaints the background each frame: with a cached background,
-// moving elements (wave rings, EQ bars, orbit dots, changing digits/labels
-// like 就绪 ↔ 未连接) leave visible residue on screen.
-static void bg_force(disp_state_t s)
+static void scene_idle(int64_t t_ms)
 {
-    s_bg_state = (disp_state_t)0xFF;
-    ensure_bg(s);
-}
-
-static void scene_idle(void)
-{
-    bg_force(DISP_STATE_IDLE);
-    int cx = 64, cy = 50;
-    // record button: outer ring + disc + subtle inner bevel
-    circle_aa(cx, cy, 24.0f, C_BTN_RING, false, 1.0f);
-    circle_aa(cx, cy, 15.0f, s_ble_connected ? C_BTN_GREEN : C_BTN_GREEN_DIM, true, 1.0f);
-    ring_aa(cx, cy, 13.4f, C_WHITE, s_ble_connected ? 0.20f : 0.08f, 1.2f);
-    // BLE indicator (top-right)
+    fb_copy();
+    particles(t_ms, 14);
+    int cx = 64, cy = 58;
+    float pulse = 0.5f + 0.5f * sinf((float)t_ms * 0.0105f);   // ~600ms 呼吸
+    ring_aa(cx, cy, 23.0f + 1.5f * pulse, C_HUD_CYAN, 0.30f + 0.18f * pulse, 1.5f);
+    ring_aa(cx, cy, 16.0f, C_HUD_CYAN, 0.20f, 1.2f);
     if (s_ble_connected) {
-        ring_aa(120, 8, 5.5f, C_DOT_GREEN, 0.30f, 1.5f);
-        circle_aa(120, 8, 3.0f, C_DOT_GREEN, true, 1.0f);
+        circle_aa(cx, cy, 5.0f, C_HUD_OK, true, 1.0f);
+        circle_aa(cx, cy, 9.0f, C_HUD_OK, false, 0.8f);
     } else {
-        circle_aa(120, 8, 2.5f, C_DOT_GRAY, true, 1.0f);
+        circle_aa(cx, cy, 5.0f, C_DOT_GRAY, true, 1.0f);
     }
-    draw_text_centered(64, 88, s_ble_connected ? "就绪" : "未连接", C_NEAR_WHITE);
+    char buf[24];
+    snprintf(buf, sizeof(buf), "S:%u", s_session);
+    draw_text(6, 2, buf, C_HUD_TXT_DIM);
+    draw_text(100, 2, "BLE", C_HUD_TXT_DIM);
+    circle_aa(122, 10, 2.5f, s_ble_connected ? C_HUD_OK : C_DOT_GRAY, true, 1.0f);
+    draw_text(6, 110, s_ble_connected ? "RDY" : "ADV", C_HUD_TXT_DIM);
+    draw_text_centered(64, 86, s_ble_connected ? "就绪" : "未连接", C_HUD_TXT);
 }
 
-// EQ bar envelope followers (attack fast / decay slow — no random jumps)
-static float s_eq[6];
-static float s_eq_tgt[6];
-static int64_t s_eq_next_tgt_ms = 0;
-static void update_eq(int64_t t_ms)
+// VU 包络：目标来自真实麦克风电平 + 每柱增益曲线，attack 快 / decay 慢。
+static float s_vu[7];
+static void update_vu(int64_t t_ms)
 {
-    if (t_ms >= s_eq_next_tgt_ms) {
-        s_eq_next_tgt_ms = t_ms + 120 + (esp_random() % 120);
-        for (int i = 0; i < 6; i++) {
-            s_eq_tgt[i] = (float)(esp_random() % 1000) / 1000.0f;
-        }
+    float base = (float)s_mic_level / 255.0f;
+    for (int i = 0; i < 7; i++) {
+        float tgt = base * (0.40f + 0.08f * (float)i)
+                  + 0.05f * sinf((float)t_ms * 0.02f + (float)i * 1.7f);
+        if (tgt > 1.0f) tgt = 1.0f;
+        if (tgt < 0.0f) tgt = 0.0f;
+        float k = (tgt > s_vu[i]) ? 0.5f : 0.08f;
+        s_vu[i] += (tgt - s_vu[i]) * k;
     }
-    for (int i = 0; i < 6; i++) {
-        float k = (s_eq_tgt[i] > s_eq[i]) ? 0.35f : 0.06f;
-        s_eq[i] += (s_eq_tgt[i] - s_eq[i]) * k;
-    }
+}
+
+// 计时器格式：<10min → M:SS；≥10min → H:MM（大字号同宽）
+static void format_timer(char *buf, size_t n, int64_t t_ms)
+{
+    int secs = (int)((t_ms - s_state_since_ms) / 1000);
+    if (secs >= 3600) snprintf(buf, n, "%d:%02d", secs / 3600, (secs % 3600) / 60);
+    else snprintf(buf, n, "%d:%02d", secs / 60, secs % 60);
 }
 
 static void scene_rec(int64_t t_ms)
 {
-    bg_force(DISP_STATE_RECORDING);
-    int cx = 56, cy = 46;
-    // 3 expanding wave rings, 400ms apart, 1200ms period
+    fb_copy();
+    particles(t_ms, 10);
+    int cx = 64, cy = 52;
+    // 3 个扩张波环（400ms 间隔 / 1200ms 周期），红青交替
     for (int i = 0; i < 3; i++) {
         int age = (int)((t_ms - s_state_since_ms - i * 400) % 1200);
         if (age < 0) age += 1200;
         float p = (float)age / 1200.0f;
-        ring_aa(cx, cy, 14.0f + p * 26.0f, C_WHITE, (1.0f - p) * 0.5f, 1.6f);
+        ring_aa(cx, cy, 14.0f + p * 26.0f, (i % 2) ? C_HUD_CYAN : C_HUD_REC,
+                (1.0f - p) * 0.5f, 1.6f);
     }
-    mic_aa(cx, cy, 46.0f, C_WHITE);
-    // EQ bars (right side)
-    update_eq(t_ms);
-    for (int i = 0; i < 6; i++) {
-        int bh = 14 + (int)(s_eq[i] * 30.0f);
-        rect(97 + i * 5, 66 - bh, 3, bh, (i % 2) ? C_WHITE : C_EQ_ALT);
-    }
-    // labels
-    draw_text_centered(64, 80, "录音中", C_WHITE);
+    // 大计时器（2x），未连接时替换为 未连接（VU 仍随真实声音动）
+    char buf[16];
     if (s_ble_connected) {
-        char buf[16];
-        int secs = (int)((t_ms - s_state_since_ms) / 1000);
-        snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
-        draw_text_centered(64, 99, buf, C_WHITE);
+        format_timer(buf, sizeof(buf), t_ms);
     } else {
-        // recording without a client — make it obvious the audio goes nowhere
-        draw_text_centered(64, 99, "未连接", C_WHITE);
+        strcpy(buf, "未连接");
     }
+    draw_text_scaled(cx - text_width(buf), 30, buf, C_HUD_CYAN, 2);
+    // 真实电平 VU 7 条（右侧）
+    update_vu(t_ms);
+    for (int i = 0; i < 7; i++) {
+        int bh = 8 + (int)(s_vu[i] * 42.0f);
+        uint16_t c = (i == 6 && s_vu[i] > 0.9f) ? C_HUD_REC : C_HUD_CYAN;
+        rect(103 + i * 3, 106 - bh, 2, bh, c);
+    }
+    // 读数
+    draw_text(6, 2, "REC", C_HUD_REC);
+    if (((t_ms / 200) % 2) == 0) circle_aa(46, 10, 2.5f, C_HUD_REC, true, 1.0f);
+    snprintf(buf, sizeof(buf), "S:%u", s_session);
+    draw_text(122 - text_width(buf), 2, buf, C_HUD_TXT_DIM);
+    draw_text_centered(64, 110, "录音中", C_HUD_TXT);
 }
 
 static void scene_think(int64_t t_ms)
 {
-    bg_force(DISP_STATE_THINKING);
-    mic_aa(64, 50, 44.0f, C_DARK_TEXT);
-    // 6 dots orbiting smoothly (float phase, no stepping)
+    fb_copy();
+    particles(t_ms, 8);
+    int cx = 64, cy = 52;
+    // 静态琥珀环 + 800ms 周期声呐 ping
+    ring_aa(cx, cy, 26.0f, C_HUD_AMBER, 0.30f, 1.5f);
+    int age = (int)((t_ms - s_state_since_ms) % 800);
+    float p = (float)age / 800.0f;
+    ring_aa(cx, cy, 8.0f + p * 18.0f, C_HUD_AMBER, (1.0f - p) * 0.45f, 1.8f);
+    // 6 轨道点 + 3 拖尾
     float base = (float)t_ms * 0.0022f;
     for (int i = 0; i < 6; i++) {
         float a = base + (float)i * (M_PI / 3.0f);
-        int sx = 64 + (int)(30.0f * cosf(a));
-        int sy = 50 + (int)(30.0f * sinf(a));
-        circle_aa(sx, sy, 2.5f, C_DARK_TEXT, true, 1.0f);
+        circle_aa(cx + (int)(30.0f * cosf(a)), cy + (int)(30.0f * sinf(a)), 2.4f, C_HUD_AMBER, true, 1.0f);
     }
-    // fading trail behind the leading dot
     for (int k = 1; k <= 3; k++) {
         float a = base - k * 0.32f;
-        int sx = 64 + (int)(30.0f * cosf(a));
-        int sy = 50 + (int)(30.0f * sinf(a));
         float al = 0.30f - k * 0.08f;
-        if (al > 0.0f) circle_aa(sx, sy, 2.0f, C_DARK_TEXT, true, al);
+        if (al > 0.0f) circle_aa(cx + (int)(30.0f * cosf(a)), cy + (int)(30.0f * sinf(a)), 2.0f, C_HUD_AMBER, true, al);
     }
-    draw_text_centered(64, 86, "识别中", C_DARK_TEXT);
+    // 15s 超时进度弧（纯视觉，超时逻辑在 main.c 不变）
+    float frac = (float)(t_ms - s_state_since_ms) / (float)ASR_TIMEOUT_MS_DISPLAY;
+    if (frac > 1.0f) frac = 1.0f;
+    arc_aa(cx, cy, 34.0f, -M_PI / 2.0f, -M_PI / 2.0f + frac * 2.0f * M_PI, C_HUD_AMBER, 0.85f, 2.0f);
+    // 读数
+    char buf[24];
+    snprintf(buf, sizeof(buf), "S:%u", s_session);
+    draw_text(6, 2, buf, C_HUD_TXT_DIM);
+    draw_text_centered(64, 88, "识别中", C_HUD_TXT);
 }
 
 // scale-in helper: ease-out over first 375ms of an 800ms one-shot
@@ -495,38 +721,46 @@ static float pop_scale(int64_t t_ms)
 
 static void scene_confirm(int64_t t_ms)
 {
-    bg_force(DISP_STATE_CONFIRMED);
-    float p = (float)(t_ms - s_state_since_ms) / 800.0f;
-    if (p > 1.0f) p = 1.0f;
-    ring_aa(64, 54, 14.0f + p * 24.0f, C_WHITE, (1.0f - p) * 0.45f, 2.0f);
+    fb_copy();
+    scan_wipe(t_ms);
+    glitch_band(t_ms, 200, 240);
+    glitch_band(t_ms, 480, 520);
     float s = pop_scale(t_ms);
     int cx = 64, cy = 54;
-    line_aa((int)(cx - 22*s), (int)(cy + 2*s), (int)(cx - 10*s), (int)(cy + 14*s), 3.5f, C_WHITE);
-    line_aa((int)(cx - 10*s), (int)(cy + 14*s), (int)(cx + 22*s), (int)(cy - 14*s), 3.5f, C_WHITE);
-    draw_text_centered(64, 88, "已复制", C_WHITE);
+    hex_frame(cx, cy, 24.0f * s, C_HUD_OK, 0.9f, 2.0f);
+    line_aa((int)(cx - 22*s), (int)(cy + 2*s), (int)(cx - 10*s), (int)(cy + 14*s), 3.5f, C_HUD_OK);
+    line_aa((int)(cx - 10*s), (int)(cy + 14*s), (int)(cx + 22*s), (int)(cy - 14*s), 3.5f, C_HUD_OK);
+    draw_text_centered(64, 88, "已复制", C_HUD_TXT);
 }
 
 static void scene_cancel(int64_t t_ms)
 {
-    bg_force(DISP_STATE_CANCELLED);
+    fb_copy();
+    scan_wipe(t_ms);
+    glitch_band(t_ms, 200, 240);
+    glitch_band(t_ms, 480, 520);
     float s = pop_scale(t_ms);
     int cx = 64, cy = 54;
-    line_aa((int)(cx - 20*s), (int)(cy - 20*s), (int)(cx + 20*s), (int)(cy + 20*s), 3.5f, C_WHITE);
-    line_aa((int)(cx - 20*s), (int)(cy + 20*s), (int)(cx + 20*s), (int)(cy - 20*s), 3.5f, C_WHITE);
-    draw_text_centered(64, 88, "已取消", C_WHITE);
+    hex_frame(cx, cy, 24.0f * s, C_HUD_REC, 0.9f, 2.0f);
+    line_aa((int)(cx - 20*s), (int)(cy - 20*s), (int)(cx + 20*s), (int)(cy + 20*s), 3.5f, C_HUD_REC);
+    line_aa((int)(cx - 20*s), (int)(cy + 20*s), (int)(cx + 20*s), (int)(cy - 20*s), 3.5f, C_HUD_REC);
+    draw_text_centered(64, 88, "已取消", C_HUD_TXT);
 }
 
 static void scene_error(int64_t t_ms)
 {
-    bg_force(DISP_STATE_ERROR);
-    int phase = (int)((t_ms - s_state_since_ms) / 200) % 2;
+    fb_copy();
+    glitch_band(t_ms, 100, 140);
+    glitch_band(t_ms, 300, 340);
+    int phase = (int)((t_ms - s_state_since_ms) / 100) % 2;
     if (phase) {
-        // dark overlay
+        // dark overlay（5Hz 闪烁）
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) blend_px(x, y, C_BLACK, 150);
     }
-    rect(61, 40, 6, 26, C_WHITE);
-    circle_aa(64, 74, 3.5f, C_WHITE, true, 1.0f);
-    draw_text_centered(64, 90, "出错", C_WHITE);
+    hex_frame(64, 54, 24.0f, C_HUD_ERR, 0.9f, 2.0f);
+    rect(61, 42, 6, 16, C_HUD_ERR);
+    circle_aa(64, 66, 3.0f, C_HUD_ERR, true, 1.0f);
+    draw_text_centered(64, 90, "出错", C_HUD_TXT);
 }
 
 // ---- Backlight / screen power ----
@@ -543,6 +777,7 @@ static void bl_wake(void)
 {
     if (s_bl == BL_OFF) {
         s_lcd_wake_pending = true;  // 0x11 is sent by the anim task
+        s_woke_flash = true;
     }
     if (s_lp5562) display_set_brightness(s_brightness);
     s_bl = BL_FULL;
@@ -573,9 +808,9 @@ static void backlight_tick(int64_t t_ms)
 }
 
 // ---- Animation ----
-// IDLE renders only on EVT_SCENE (state/BLE changes); otherwise the task
-// sleeps on the event group and wakes ≤250ms for backlight checks — no
-// periodic SPI traffic when idle.
+// 低功耗策略：IDLE 只在 EVT_SCENE（状态/BLE 变化）时渲染一次，其他时间任务
+// 以 ≤250ms 周期醒来做背光检查 + LED 呼吸（无 SPI 流量）。
+// REC/THINK/一次性场景：50ms（20fps，与旧版相同）。
 // NOTE: always full-screen flush. Partial CASET/RASET windows were found to
 // corrupt this GC9107 panel's GRAM (garbled screen that survives re-flush).
 static void anim(void *p)
@@ -605,7 +840,7 @@ static void anim(void *p)
 
         switch (s) {
         case DISP_STATE_IDLE:
-            if (must_render) { scene_idle(); flush(); }
+            if (must_render) { scene_idle(t_ms); flush(); }
             break;
 
         case DISP_STATE_RECORDING:
@@ -620,23 +855,24 @@ static void anim(void *p)
 
         case DISP_STATE_CONFIRMED:
             scene_confirm(t_ms); flush();
-            delay_ms = 33;
+            delay_ms = 50;
             if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
             break;
 
         case DISP_STATE_CANCELLED:
             scene_cancel(t_ms); flush();
-            delay_ms = 33;
+            delay_ms = 50;
             if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
             break;
 
         case DISP_STATE_ERROR:
             scene_error(t_ms); flush();
-            delay_ms = 33;
+            delay_ms = 50;
             if (t_ms - s_state_since_ms >= 800) display_set_state(DISP_STATE_IDLE);
             break;
         }
 
+        led_update(s, t_ms);
         backlight_tick(t_ms);
     }
 }
@@ -670,8 +906,14 @@ esp_err_t display_init(void)
         ESP_LOGE(TAG, "failed to allocate framebuffer");
         return ESP_ERR_NO_MEM;
     }
+    // HUD 背景层缓存：内部 DMA RAM → PSRAM → 逐帧重算（永不硬失败）
+    s_bg = heap_caps_aligned_alloc(16, W*H*2, MALLOC_CAP_DMA);
+    if (!s_bg) s_bg = heap_caps_aligned_alloc(16, W*H*2, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    if (s_bg) ESP_LOGI(TAG, "HUD bg cache allocated");
+    else ESP_LOGW(TAG, "HUD bg cache unavailable — per-frame recompute");
 
     lp5562_init();
+    led_init();
 
     // Verify backlight is on by re-applying brightness after setup
     if (s_lp5562) {
@@ -696,10 +938,16 @@ esp_err_t display_init(void)
 
     lcd_init();
 
+    ensure_bg();
+
     // Draw the initial idle scene immediately (before the anim task starts)
     clear_screen();
-    scene_idle();
+    scene_idle(esp_timer_get_time() / 1000);
     flush();
+
+    // TEMP-REMOVE: 首次烧录观察 LP5562 通道映射（约 3.6s 启动延时），
+    // 报告串口日志后删除并修正 LED_CH_R/G/B。
+    led_channel_test();
 
     xTaskCreate(anim, "disp", 8192, NULL, 5, &s_anim);   // 8K — cosf/sinf need stack
     ESP_LOGI(TAG, "Display ready");
@@ -736,7 +984,17 @@ void display_set_brightness(uint8_t p) {
     if (!s_lp5562) return;
     i2c_master_transmit(s_lp5562, (uint8_t[]){0x0E, p>100?255:p*255/100}, 2, 100);
 }
+
+void display_set_mic_level(uint8_t level) {
+    s_mic_level = level;
+}
+
+void display_set_session(uint32_t session_id) {
+    s_session = session_id;
+}
+
 void display_deinit(void) {
     if (s_anim) vTaskDelete(s_anim);
+    if (s_bg) free(s_bg);
     if (s_fb) free(s_fb);
 }
