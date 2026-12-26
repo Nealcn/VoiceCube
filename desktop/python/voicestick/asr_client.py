@@ -3,7 +3,6 @@ import asyncio
 import logging
 import uuid
 from typing import Optional, Callable
-from dataclasses import dataclass
 
 import aiohttp
 from aiohttp import WSMsgType
@@ -14,11 +13,8 @@ from .ogg_opus_muxer import OggOpusMuxer
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class AsrSegment:
-    text: str
-    is_final: bool = False
-    segment_index: int = 0
+# AsrSegment 定义在协议层（asr_protocol），此处 re-export 保持既有 import 路径可用
+AsrSegment = proto.AsrSegment
 
 
 class AsrClient:
@@ -40,7 +36,7 @@ class AsrClient:
 
         self.on_partial: Optional[Callable[[str], None]] = None
         self.on_final: Optional[Callable[[str], None]] = None
-        self.on_segment: Optional[Callable[[AsrSegment], None]] = None
+        self.on_segment: Optional[Callable[[list], None]] = None
         self.on_error: Optional[Callable[[str], None]] = None
 
     async def start(self) -> bool:
@@ -141,16 +137,18 @@ class AsrClient:
         self._muxer.reset()
 
     async def stop(self):
-        """关闭连接"""
-        self._running = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        await self._cleanup()
+        """关闭连接（与 start_session 用同一把锁串行化：清除后立刻重新录音时，
+        stop 不会误关新会话的 WebSocket）"""
+        async with self._start_lock:
+            self._running = False
+            if self._task:
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
+                self._task = None
+            await self._cleanup()
 
     async def send_audio(self, opus_data: bytes, is_last: bool = False):
         if not self._ws or self._ws.closed or not self._running:
@@ -180,20 +178,22 @@ class AsrClient:
 
     def _handle_binary(self, data: bytes):
         hex_preview = data[:80].hex()
-        logger.info("📨 WS消息 %d字节: %s", len(data), hex_preview)
+        logger.debug("📨 WS消息 %d字节: %s", len(data), hex_preview)
 
         # 先尝试事件响应格式
         ev = proto.parse_event_response(data)
         if ev:
-            logger.info("  → 事件 id=%d 名称=%s payload=%s",
-                         ev.event_id, ev.event_name, ev.payload_text[:200] if ev.payload_text else "(空)")
+            # payload 截断到 600 字符 —— 分句信息在 result.utterances 里，
+            # 截太短会看不到（排查「成稿没处理改口」时需要）
+            logger.debug("  → 事件 id=%d 名称=%s payload=%s",
+                         ev.event_id, ev.event_name, ev.payload_text[:600] if ev.payload_text else "(空)")
             self._handle_event(ev)
             return
 
         # 再尝试通用响应格式
         resp = proto.parse_response(data)
         if resp:
-            logger.info("  → 响应 error=%s final=%s text=%s",
+            logger.debug("  → 响应 error=%s final=%s text=%s",
                          resp.is_error, resp.is_final, resp.text[:200] if resp.text else "(空)")
             self._handle_asr_response(resp)
             return
@@ -207,9 +207,17 @@ class AsrClient:
             if text and self.on_partial:
                 self.on_partial(text)
         elif ev.event_id == proto.EVENT_ASR_RESPONSE:
-            text = proto._json_extract(ev.payload_text, "text") or ev.payload_text
-            if text and self.on_final:
-                self.on_final(text)
+            # 用 JSON 解析取完整文本（开了 show_utterances 后响应里有多个 text 字段，
+            # 正则取"第一个"会拿到分句而非定稿）
+            text = proto.parse_final_text(ev.payload_text) or ev.payload_text
+            # 分句信息（utterances）—— 成稿时用来识别用户中途改口
+            segments = proto.parse_utterances(ev.payload_text)
+            if segments and self.on_segment:
+                self.on_segment(segments)
+            # 即使是空文本也触发 on_final：让上层把“识别中…”状态复位到就绪，
+            # 不能因为结果为空就一直卡在思考色（coordinator 会忽略空内容）
+            if self.on_final:
+                self.on_final(text or "")
         elif ev.event_id == proto.EVENT_SESSION_STARTED:
             logger.info("ASR 会话已开始")
             self._session_start_ok = True
@@ -240,11 +248,17 @@ class AsrClient:
                 self.on_error(resp.text)
             return
         if resp.is_final:
-            logger.info("ASR 最终结果: %s", resp.text[:200])
-            if resp.text and self.on_final:
-                self.on_final(resp.text)
+            logger.debug("ASR 最终结果: %s", resp.text[:200])
+            # 通用响应格式同样要解析分句 —— 之前这条路径完全没解析，
+            # 导致走 MESSAGE_RESPONSE 格式时成稿永远拿不到改口信息
+            if resp.raw:
+                segments = proto.parse_utterances(resp.raw)
+                if segments and self.on_segment:
+                    self.on_segment(segments)
+            if self.on_final:
+                self.on_final(resp.text or "")
         else:
-            logger.info("ASR 中间结果: %s", resp.text[:200])
+            logger.debug("ASR 中间结果: %s", resp.text[:200])
             if resp.text and self.on_partial:
                 self.on_partial(resp.text)
 
@@ -258,16 +272,16 @@ class AsrClient:
         try:
             msg = await asyncio.wait_for(self._ws.receive(), timeout=timeout)
             if msg.type == WSMsgType.BINARY:
-                logger.info("收到消息: %d 字节, 前32字节=%s", len(msg.data), msg.data[:32].hex())
+                logger.debug("收到消息: %d 字节, 前32字节=%s", len(msg.data), msg.data[:32].hex())
                 # 尝试 VoiceStick 事件格式
                 ev = proto.parse_event_response(msg.data)
                 if ev:
-                    logger.info("事件 id=%d payload=%s", ev.event_id, ev.payload_text[:200])
+                    logger.debug("事件 id=%d payload=%s", ev.event_id, ev.payload_text[:200])
                     return ev.event_id == target_event_id
                 # 尝试 Volcengine 标准响应格式
                 resp = proto.parse_response(msg.data)
                 if resp:
-                    logger.info("响应: error=%s text=%s", resp.is_error, resp.text[:200])
+                    logger.debug("响应: error=%s text=%s", resp.is_error, resp.text[:200])
                     return not resp.is_error  # 任何非错误的响应都算成功
             return False
         except asyncio.TimeoutError:

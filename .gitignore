@@ -30,5 +30,9 @@ temp_*/
 *.output
 *.old
 
+# Desktop launcher scripts are tracked (the global *.bat rule above is
+# for throwaway build/flash helpers, not the desktop entry points)
+!desktop/python/*.bat
+
 # Desktop exe packaging
 desktop/python/*.spec

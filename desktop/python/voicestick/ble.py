@@ -6,6 +6,7 @@ from typing import Optional, Callable
 import bleak
 from bleak import BleakScanner, BleakClient
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 
 from .protocol import (
     SERVICE_UUID, AUDIO_TX_UUID, STATE_TX_UUID, CONTROL_RX_UUID,
@@ -24,6 +25,9 @@ class BleClient:
         self._audio_char = None
         self._state_char = None
         self._control_char = None
+        self._connect_lock = asyncio.Lock()  # 防并发连接
+        self._connect_cancel_event = asyncio.Event()  # 连接取消事件
+        self._connected_notified = False  # 已对当前连接触发过 on_connected
 
         # 回调
         self.on_audio_frame: Optional[Callable[[AudioFrame], None]] = None
@@ -44,6 +48,42 @@ class BleClient:
     def device_name(self) -> str:
         return self._device_name
 
+    @staticmethod
+    def _device_to_dict(d, adv=None) -> dict:
+        """把 bleak 的 BLEDevice/AdvertisementData 转成统一 dict（附带 device 对象，
+        后续 connect(device=...) 可直接复用，避免 WinRT 再扫一次）。"""
+        name = getattr(d, 'name', None) or ''
+        if not name and adv is not None:
+            name = getattr(adv, 'local_name', None) or ''
+        rssi = getattr(adv, 'rssi', None) if adv is not None else None
+        if rssi is None:
+            rssi = getattr(d, 'rssi', 0) or 0
+        details = getattr(d, 'details', None) or {}
+        manufacturer_data = {}
+        if hasattr(d, 'manufacturer_data') and d.manufacturer_data:
+            for mid, mdata in d.manufacturer_data.items():
+                manufacturer_data[str(mid)] = mdata.hex()
+        service_uuids = []
+        if adv is not None:
+            service_uuids = list(getattr(adv, 'service_uuids', None) or [])
+        if not service_uuids and hasattr(d, 'service_uuids') and d.service_uuids:
+            service_uuids = list(d.service_uuids)
+        tx_power = getattr(adv, 'tx_power', None) if adv is not None else None
+        if tx_power is None and isinstance(details, dict):
+            tx_power = details.get('tx_power')
+        platform_data = details.get('platform_data', {}) if isinstance(details, dict) else {}
+        if not manufacturer_data and isinstance(platform_data, dict):
+            manufacturer_data = platform_data.get('ManufacturerData', {}) or {}
+        return {
+            "address": d.address,
+            "name": name,
+            "rssi": rssi,
+            "manufacturer_data": manufacturer_data,
+            "service_uuids": service_uuids,
+            "tx_power": tx_power,
+            "device": d,
+        }
+
     async def scan(self, timeout: float = 5.0) -> list[dict]:
         """扫描 BLE 设备，返回全部结果（配对对话框自行过滤）"""
         devices = []
@@ -56,107 +96,173 @@ class BleClient:
         if isinstance(discovered, dict):
             discovered = discovered.values()
         for d in discovered:
-            name = d.name or ""
-            rssi = getattr(d, 'rssi', 0) or 0
-            logger.debug("BLE扫描到: %s (%s) RSSI=%d", name, d.address, rssi)
-            devices.append({
-                "address": d.address,
-                "name": name,
-                "rssi": rssi,
-            })
-        logger.info("BLE扫描完成: 发现 %d 个设备", len(devices))
+            info = self._device_to_dict(d)
+            logger.debug("BLE扫描到: %s (%s) RSSI=%d adv=%s",
+                         info["name"], info["address"], info["rssi"], info["manufacturer_data"])
+            devices.append(info)
+        logger.debug("BLE扫描完成: 发现 %d 个设备", len(devices))
         return devices
 
-    async def connect(self, address: str, name: str = "", timeout: float = 15.0):
-        """连接 BLE 设备。timeout: 配对/手动连接用默认 15s;自动重连传 8s,
-        避免设备正在重启时直连挂满 15 秒才进扫描回退。"""
+    async def scan_until(self, match_fn, timeout: Optional[float] = None) -> Optional[dict]:
+        """事件驱动扫描：检测到 match_fn(info) 为真的设备立即返回（不等固定扫描窗口）。
+
+        timeout=None 表示持续扫描直到匹配或被取消。
+        """
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        def _on_detect(device, adv):
+            if fut.done():
+                return
+            try:
+                info = self._device_to_dict(device, adv)
+                if match_fn(info):
+                    fut.set_result(info)
+            except Exception:
+                pass
+
+        scanner = BleakScanner(detection_callback=_on_detect)
+        await scanner.start()
+        try:
+            if timeout is None:
+                info = await fut
+            else:
+                try:
+                    info = await asyncio.wait_for(fut, timeout)
+                except asyncio.TimeoutError:
+                    info = None
+        finally:
+            try:
+                await scanner.stop()
+            except Exception:
+                pass
+        return info
+
+    async def connect(self, address: str, name: str = "", timeout: float = 15.0, device=None):
+        """连接 BLE 设备。
+
+        timeout: 连接/查找超时；device: 扫描得到的 BLEDevice（可选），
+        传了就不再按地址重扫（WinRT 下 BleakClient(address) 会先 find_device_by_address）。
+        """
         if self.is_connected:
             logger.info("BLE 已连接，跳过重复连接: %s", self._device_name)
             return
-        self._last_address = address
-        self._device_name = name
-        device_id = name[3:] if name.startswith(("VS-", "VC-")) else address.replace(":", "")
-        self._device_id = device_id
-
-        def _disconnect_callback(client):
-            logger.info("BLE 断开连接: %s", self._device_name)
-            if self.on_disconnected:
-                self.on_disconnected()
-
-        self._client = BleakClient(address, disconnected_callback=_disconnect_callback)
-
-        try:
-            await self._client.connect(timeout=timeout)
-            logger.info("BLE 已连接: %s (%s)", self._device_name, address)
-        except Exception as e:
-            logger.error("BLE 连接失败: %s", e)
-            if self.on_error:
-                self.on_error(f"连接失败: {e}")
-            self._client = None
+        if self._connect_lock.locked():
+            logger.info("BLE 正在连接中，跳过: %s", name or address)
             return
+        async with self._connect_lock:
+            # 双检锁：拿到锁后可能已连上
+            if self.is_connected:
+                return
+            self._connect_cancel_event.clear()
+            self._last_address = address
+            self._device_name = name
+            device_id = name[3:] if name.startswith(("VS-", "VC-")) else address.replace(":", "")[-4:]
+            self._device_id = device_id
 
-        # 发现服务和特征
-        try:
-            for service in self._client.services:
-                if service.uuid.lower() == SERVICE_UUID:
-                    for char in service.characteristics:
-                        cu = char.uuid.lower()
-                        if cu == AUDIO_TX_UUID:
-                            self._audio_char = char
-                        elif cu == STATE_TX_UUID:
-                            self._state_char = char
-                        elif cu == CONTROL_RX_UUID:
-                            self._control_char = char
-        except Exception as e:
-            logger.error("服务发现失败: %s", e)
-            if self.on_error:
-                self.on_error(f"服务发现失败: {e}")
-            await self.disconnect()
-            return
+            def _disconnect_callback(client):
+                # 旧连接/未就绪连接（连接失败清理、显式 disconnect）的迟到回调
+                # 不能把已经重连成功的新连接误判为断开
+                if client is not self._client or not self._connected_notified:
+                    logger.debug("忽略过期或未就绪连接的断开回调: %s", self._device_name)
+                    return
+                self._connected_notified = False
+                logger.info("BLE 断开连接: %s", self._device_name)
+                if self.on_disconnected:
+                    self.on_disconnected()
 
-        if not all([self._audio_char, self._state_char, self._control_char]):
-            missing = []
-            if not self._audio_char: missing.append("audio_tx")
-            if not self._state_char: missing.append("state_tx")
-            if not self._control_char: missing.append("control_rx")
-            err = f"缺少必要特征: {', '.join(missing)}"
-            logger.error(err)
-            if self.on_error:
-                self.on_error(err)
-            await self.disconnect()
-            return
+            target = device if device is not None else address
+            self._client = BleakClient(target, disconnected_callback=_disconnect_callback)
 
-        # 订阅通知
-        try:
-            await self._client.start_notify(
-                self._audio_char.uuid,
-                self._on_audio_notify
-            )
-            await self._client.start_notify(
-                self._state_char.uuid,
-                self._on_state_notify
-            )
-        except Exception as e:
-            logger.error("订阅通知失败: %s", e)
-            if self.on_error:
-                self.on_error(f"订阅通知失败: {e}")
-            await self.disconnect()
-            return
-
-        logger.info("BLE 服务就绪: %s", self._device_name)
-        if self.on_connected:
-            self.on_connected(self._device_name)
-
-    async def disconnect(self):
-        if self._client and self._client.is_connected:
             try:
+                await self._client.connect(timeout=timeout)
+                logger.info("BLE 已连接: %s (%s)", self._device_name, address)
+            except asyncio.CancelledError:
+                logger.warning("BLE 连接被取消: %s (%s)", self._device_name, address)
+                await self._cleanup_client()
+                return
+            except Exception as e:
+                logger.error("BLE 连接失败: %s", e)
+                if self.on_error:
+                    self.on_error(f"连接失败: {e}")
+                await self._cleanup_client()
+                return
+
+            # 发现服务和特征
+            try:
+                for service in self._client.services:
+                    if service.uuid.lower() == SERVICE_UUID:
+                        for char in service.characteristics:
+                            cu = char.uuid.lower()
+                            if cu == AUDIO_TX_UUID:
+                                self._audio_char = char
+                            elif cu == STATE_TX_UUID:
+                                self._state_char = char
+                            elif cu == CONTROL_RX_UUID:
+                                self._control_char = char
+            except Exception as e:
+                logger.error("服务发现失败: %s", e)
+                if self.on_error:
+                    self.on_error(f"服务发现失败: {e}")
                 await self._client.disconnect()
-            except Exception:
-                pass
-        self._client = None
+                await self._cleanup_client()
+                return
+
+            if not all([self._audio_char, self._state_char, self._control_char]):
+                missing = []
+                if not self._audio_char: missing.append("audio_tx")
+                if not self._state_char: missing.append("state_tx")
+                if not self._control_char: missing.append("control_rx")
+                err = f"缺少必要特征: {', '.join(missing)}"
+                logger.error(err)
+                if self.on_error:
+                    self.on_error(err)
+                await self._client.disconnect()
+                await self._cleanup_client()
+                return
+
+            # 订阅通知
+            try:
+                await self._client.start_notify(
+                    self._audio_char.uuid,
+                    self._on_audio_notify
+                )
+                await self._client.start_notify(
+                    self._state_char.uuid,
+                    self._on_state_notify
+                )
+            except Exception as e:
+                logger.error("订阅通知失败: %s", e)
+                if self.on_error:
+                    self.on_error(f"订阅通知失败: {e}")
+                await self._client.disconnect()
+                await self._cleanup_client()
+                return
+
+            logger.info("BLE 服务就绪: %s", self._device_name)
+            self._connected_notified = True
+            if self.on_connected:
+                self.on_connected(self._device_name)
+
+    async def _cleanup_client(self):
+        """安全清理 _client 引用，不再持有即可被 GC 回收"""
         self._audio_char = None
         self._state_char = None
         self._control_char = None
+        self._connected_notified = False
+        self._client = None
+
+    async def disconnect(self):
+        # 先摘掉当前引用，再断开底层 client：
+        # 主动断开的回调会被 stale 检查忽略，不应触发“掉线重连”流程
+        client = self._client
+        await self._cleanup_client()
+        if client:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception:
+                pass
 
     async def send_control(self, data: bytes):
         """发送控制命令 (write without response)"""
@@ -187,9 +293,9 @@ class BleClient:
             self.on_audio_frame(frame)
 
     def _on_state_notify(self, sender, data: bytearray):
-        logger.info("收到状态通知: %d 字节: %s", len(data), bytes(data)[:120])
+        logger.debug("收到状态通知: %d 字节: %s", len(data), bytes(data)[:120])
         event = parse_state_event(bytes(data))
         if event:
-            logger.info("解析为事件: %s button=%s", event.event, event.button)
+            logger.debug("解析为事件: %s button=%s", event.event, event.button)
             if self.on_state_event:
                 self.on_state_event(event)
