@@ -60,21 +60,28 @@ d:\yuyin-fixed/
 │   └── partitions.csv           # 分区表（8MB）
 │
 ├── tools/gen_font.py            # 位图字体生成脚本（PIL，重新生成 font_data.h）
+├── tools/sync_desktop.py        # 桌面端同步脚本（本仓库是唯一主副本）
 │
-├── desktop/python/               # Python 桌面端
-│   ├── main.py                  # 入口（PyQt5 + asyncio 双线程）
+├── desktop/python/               # Python 桌面端（与 StopWatch 项目共用，见「共享桌面端」）
+│   ├── main.py                  # 入口（PyQt5 + asyncio 双线程 + 单实例保护）
+│   ├── 启动桌面端.bat            # 一键启动（自动探测 Python、装依赖、后台运行）
+│   ├── run.bat / run_debug.bat   # 精简启动 / DEBUG 日志启动
+│   ├── verify_*.py              # 离线自检脚本（10 个，覆盖注入/主题/成稿/停靠等）
+│   ├── tools/                   # PowerShell 辅助（单实例检测、消息框、隐藏启动）
 │   └── voicestick/
-│       ├── app.py               # 主应用（托盘图标 + 浮球窗口管理）
+│       ├── app.py               # 主应用（托盘图标 + 浮球窗口管理 + 自动重连）
 │       ├── ble.py               # BLE 客户端（bleak）
 │       ├── protocol.py          # BLE 协议解析
 │       ├── asr_client.py        # ASR WebSocket 客户端（火山引擎）
 │       ├── asr_protocol.py      # 火山引擎二进制协议
-│       ├── coordinator.py       # 状态机（BLE + ASR 流式协调）
-│       ├── input_injector.py    # 文本注入（SendInput）
-│       ├── llm_translation_client.py  # LLM 翻译/润色客户端
+│       ├── coordinator.py       # 状态机（BLE + ASR 流式协调 + 成稿/翻译）
+│       ├── input_injector.py    # 文本注入（SendInput）+ 剪贴板暂存/还原
+│       ├── llm_translation_client.py  # LLM 成稿/翻译客户端
+│       ├── single_instance.py   # 单实例保护（互斥锁）
+│       ├── themes.py            # 悬浮球色系主题
 │       ├── config.py            # JSON 配置管理
 │       └── ui/
-│           ├── floatball.py     # 悬浮球交互界面（主球 + 复制 + 功能按钮）
+│           ├── floatball.py     # 悬浮球交互界面（主球 + 复制 + 功能按钮 + 贴边停靠）
 │           ├── pairing.py       # BLE 配对对话框
 │           └── settings.py      # 设置对话框
 │
@@ -83,6 +90,57 @@ d:\yuyin-fixed/
 ├── flash_fw.py                  # 编译+烧录脚本
 └── monitor.py                   # 串口监视器
 ```
+
+---
+
+## 共享桌面端（与 StopWatch 项目）
+
+本仓库的 `desktop/python/` 是桌面端的**唯一主副本**。`D:\StopWatchNew\StopWatch` 项目的
+`desktop/` 是它的镜像 —— 两边的固件都实现同一套 BLE 协议
+（Service `8f2f0b84-…5100`，`audio_tx`/`state_tx`/`control_rx`，音频帧 16 字节头，
+事件 `button_down`/`button_up`），因此**同一个桌面端客户端能同时驱动两种设备**。
+
+改完本仓库的桌面端后，用同步脚本推到另一个项目：
+
+```bash
+python tools/sync_desktop.py --check    # 只比对差异（CI 用，有差异时退出码 1）
+python tools/sync_desktop.py            # 同步（镜像式覆盖，自动删除目标多余文件）
+```
+
+脚本默认目标 `D:\StopWatchNew\StopWatch\desktop`，可用 `--target` 改。
+
+---
+
+## OpenSpec
+
+本项目已启用 [OpenSpec](https://github.com/Fission-AI/OpenSpec) 规格驱动开发流程，
+所有产物（提案、规格、设计、任务）用**中文**撰写。
+
+```bash
+openspec list              # 进行中的变更
+openspec list --specs      # 当前生效的规格
+openspec validate --all    # 校验规格与变更
+```
+
+| 目录 | 作用 |
+|------|------|
+| `openspec/specs/` | 系统**当前**的行为规格（7 个能力，47 条 requirement） |
+| `openspec/changes/` | 进行中的变更提案（proposal / specs / design / tasks） |
+| `openspec/changes/archive/` | 已完成并归档的变更 |
+
+已建立的能力规格：
+
+| 能力 | 覆盖内容 |
+|------|----------|
+| `ble-protocol` | GATT 契约、音频帧格式、状态事件、控制命令、两固件兼容 |
+| `firmware-state-machine` | 状态流转、按键语义、识别超时、断连收敛、编码器并发安全 |
+| `firmware-display-power` | 屏幕状态映射、整屏刷新、背光分级节能、音频时钟稳定性 |
+| `desktop-ble-session` | 扫描配对、连接订阅、并发保护、过期回调隔离、自动重连、单实例 |
+| `desktop-transcription` | 流式 ASR、成稿契约与静默回退、翻译、剪贴板输出与还原 |
+| `floatball-ui` | 功能按钮、就地编辑、贴边停靠、状态配色、主题、置顶 |
+| `shared-desktop-client` | 唯一主副本、同步工具、镜像边界、固件兼容前提 |
+
+在 Claude Code 中可用 `/openspec-propose` 发起一个新变更。
 
 ---
 
@@ -98,6 +156,14 @@ python flash_fw.py
 自动编译并烧录到 COM3。
 
 ### 运行桌面端
+
+推荐双击启动（自动探测 Python、缺依赖自动安装、后台运行不弹黑窗）：
+
+```bat
+d:\yuyin-fixed\desktop\python\启动桌面端.bat
+```
+
+或者手动运行：
 
 ```bash
 cd D:\yuyin-fixed\desktop\python
@@ -226,9 +292,12 @@ python main.py
 |------|------|
 | ✕ 清除 | 清除当前识别结果 |
 | 📋 复制 | 复制识别结果到剪贴板 |
-| ✨ 润色 | 调用 LLM 将口语整理成书面语（需在设置中填写 LLM API Key） |
+| ✨ 成稿 | 调用 LLM 将口语整理成书面语（需在设置中填写 LLM API Key） |
 | 🌐 翻译 | 调用 LLM 翻译成目标语言（需在设置中填写 LLM API Key） |
 | 💾 保存 | 将结果追加保存到桌面 `notes.md` |
+
+此外：识别结果可以**点击文字就地编辑**后直接使用；悬浮球**拖到屏幕边缘会贴边停靠**
+（收成窄条，可沿边缘滑动），停靠位置和色系都会被记住。
 
 ### 设置说明
 
@@ -236,17 +305,22 @@ python main.py
 
 | 分组 | 选项 | 说明 |
 |------|------|------|
+| **外观** | 悬浮球色系 | 冰蓝 / 薄荷 / 樱花粉 / 琥珀，联动悬浮球、贴边窄条与按钮配色 |
 | **语音识别** | ASR 服务器 | 火山引擎 WebSocket 地址（默认即可） |
 | | API Key | 你申请的火山引擎 APP Key |
 | **输入配置** | 自动复制文字 | 打开：识别完成后自动复制到剪贴板，你手动 Ctrl+V 粘贴 / 关闭：只显示在悬浮球上 |
 | | 已配对设备 | 已配对的设备 ID，逗号分隔 |
-| **LLM 大模型** | API 地址 / Key / 模型 | 用于润色和翻译功能的 LLM（可选，兼容 OpenAI 格式的 API） |
-| **LLM 润色** | 启用 + 提示词 | 将识别结果整理为书面表达（如去口语化） |
-| **翻译** | 启用 + 目标语言 | 将识别结果翻译为目标语言 |
+| **LLM 大模型** | API 地址 / Key / 模型 | 用于成稿和翻译功能的 LLM（可选，兼容 OpenAI 格式的 API，默认 DeepSeek） |
+| **成稿** | 识别完成后自动成稿 | 默认开；失败时静默回退原文，不会打断识别。关闭后悬浮球也不再显示「成稿」按钮 |
+| | 成稿提示词 / 超时秒数 | 自定义提示词与总时长上限（默认 8 秒） |
+| **翻译** | 启用 + 目标语言 + 语气风格 | 语气风格：跟随原文 / 口语自然 / 书面正式 / 商务简洁，可再加补充要求 |
 
 ### 输出流程
 
 识别完成后文字**自动复制到剪贴板**（可在设置中关闭），你切换到目标窗口后手动 **Ctrl+V** 粘贴。`input_injector.py` 中的模拟打字（SendInput Unicode）保留为备用实现。
+
+若开启了「识别完成后自动成稿」，复制的是**成稿后的文本**（失败时静默用原文）；
+未配置 LLM API Key 时成稿整体跳过，行为与未开启时一致。
 
 ---
 

@@ -23,6 +23,10 @@ __pycache__/
 *.swp
 *.swo
 
+# 本机专用的 Claude Code 设置（含个人权限列表），不入库；
+# .claude/skills/ 下的项目级 skill 需要入库
+.claude/settings.local.json
+
 # Temp files
 temp_*/
 *.log

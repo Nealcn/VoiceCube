@@ -1,0 +1,33 @@
+schema: spec-driven
+
+context: |
+  Language: zh
+  All artifacts must be written in zh.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Project: VoiceCube — M5AtomS3R + Atomic Echo Base 的蓝牙语音输入设备，
+  固件（ESP-IDF/C）与桌面端（Python/PyQt5）同仓库。
+  桌面端与 StopWatch 项目共用，主副本在 desktop/python，改动须经 tools/sync_desktop.py 同步。
+  固件 BLE 协议必须与 StopWatch 固件保持一致，否则共用桌面端的前提失效。
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
