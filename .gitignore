@@ -40,3 +40,7 @@ temp_*/
 
 # Desktop exe packaging
 desktop/python/*.spec
+
+# 本机 Claude 记忆文件（不入库）
+desktop/python/.memory/
+desktop/python/CLAUDE.md
