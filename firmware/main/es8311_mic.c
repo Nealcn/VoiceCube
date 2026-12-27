@@ -15,6 +15,8 @@ static es8311_codec_handle_t s_codec = NULL;   /* handle from es8311_audio_init(
 static bool s_capturing = false;
 static uint32_t s_session_id = 0;
 static es8311_mic_data_cb_t s_data_cb = NULL;
+static TaskHandle_t s_read_task = NULL;   /* 读任务句柄：start() 时通知唤醒 */
+
 
 #define DMA_BUF_SIZE    2048
 typedef struct { int16_t buf[DMA_BUF_SIZE / 2]; } rbuf_t;
@@ -47,6 +49,8 @@ esp_err_t es8311_mic_start(uint32_t session_id)
     s_capturing = true;
 
     esp_err_t err = es8311_audio_start_capture(s_codec);
+    /* 读任务空闲时阻塞在通知上（不再 100ms 轮询），这里唤醒它 */
+    if (s_read_task) xTaskNotifyGive(s_read_task);
     if (err == ESP_OK)
         ESP_LOGI(TAG, "started session=%u", session_id);
     else
@@ -84,6 +88,7 @@ esp_err_t es8311_mic_deinit(void)
 void es8311_mic_read_task(void *arg)
 {
     ESP_LOGI(TAG, "read task started (esp_codec_dev)");
+    s_read_task = xTaskGetCurrentTaskHandle();
     rbuf_t *rb = malloc(sizeof(*rb));
     if (!rb) { vTaskDelete(NULL); return; }
 
@@ -95,9 +100,8 @@ void es8311_mic_read_task(void *arg)
     while (1) {
         if (!s_capturing || !s_codec) {
             was_paused = true;
-            // 100ms idle poll: keeps light sleep efficient (10ms would wake
-            // the CPU 100x/s while idle)
-            vTaskDelay(pdMS_TO_TICKS(100));
+            // 空闲时阻塞等 es8311_mic_start() 的通知，不再 100ms 轮询唤醒
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
 

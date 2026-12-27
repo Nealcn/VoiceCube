@@ -28,6 +28,11 @@ idf_component_register(
 set(VC_DISPLAY_PPM_DUMP 0 CACHE STRING "dump scenes as PPM at boot (debug)")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE VC_DISPLAY_PPM_DUMP=${VC_DISPLAY_PPM_DUMP})
 
+# 渲染耗时剖面日志（prof[N]: light=... acc=...）。默认关：正常固件不往串口
+# 写周期日志，也省掉每帧的 esp_timer 计时；排查性能时设为 1。
+set(VC_DISPLAY_PROF 0 CACHE STRING "log per-frame render profile (debug)")
+target_compile_definitions(${COMPONENT_LIB} PRIVATE VC_DISPLAY_PROF=${VC_DISPLAY_PROF})
+
 # 显示热路径单独用 -O2：整工程是 -Os（省体积），但光场合成的内层循环
 # 每帧要跑约 2.8 万次，-Os 下实测 8.4ms，-O2 能压到目标以内。
 set_source_files_properties(scene.c render.c PROPERTIES COMPILE_OPTIONS "-O2")

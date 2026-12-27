@@ -43,8 +43,11 @@ static const char *TAG = "display";
 
 // 帧率：光场是慢速流动，10~12fps 与 30fps 观感无差别，但 CPU 与 SPI
 // 占用差 2~3 倍。录音期间音频链路要抢 CPU，低帧率是实打实的帮助。
+// 背光变暗（30s 无操作）后进一步降到 3fps：此时屏幕几乎看不清，刷新整屏
+// 的 32KB SPI 传输没有必要。
 #define FPS_ACTIVE      12
 #define FPS_IDLE        10
+#define FPS_IDLE_DIM    3
 
 // 调试：开机把每个场景导出一次为 PPM（仅此宏为 1 时生效）。
 // 用来与 Python 参考渲染做逐像素对拍，验证整数实现与设计稿一致。
@@ -259,6 +262,8 @@ static void ppm_dump_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(1500));   // 给开机日志一点时间
+    // 静默其它日志：避免日志行插进 base64 大行里把帧数据弄坏
+    esp_log_level_set("*", ESP_LOG_NONE);
     for (;;) {
         for (int phase = 0; phase < 2; phase++) {
             int64_t t = phase == 0 ? 0 : 400;   // 动画相位：验证呼吸/扩散等动效
@@ -283,8 +288,14 @@ static void anim(void *p)
     (void)p;
     int delay_ms = 1000 / FPS_IDLE;
     for (;;) {
-        TickType_t tmo = pdMS_TO_TICKS(delay_ms);
-        if (tmo > pdMS_TO_TICKS(100)) tmo = pdMS_TO_TICKS(100);
+        // 背光熄灭且空闲时彻底阻塞等事件（display_wake / display_set_state
+        // 会设 EVT_SCENE 唤醒），不再每 100ms 超时空转醒一次。
+        TickType_t tmo;
+        if (s_bl == BL_OFF && s_state == DISP_STATE_IDLE) {
+            tmo = portMAX_DELAY;
+        } else {
+            tmo = pdMS_TO_TICKS(delay_ms);
+        }
         xEventGroupWaitBits(s_evt, EVT_SCENE, pdTRUE, pdFALSE, tmo);
 
         int64_t t_ms = esp_timer_get_time() / 1000;
@@ -301,7 +312,13 @@ static void anim(void *p)
 
         disp_state_t s = s_state;
         bool active = (s != DISP_STATE_IDLE);
-        delay_ms = 1000 / (active ? FPS_ACTIVE : FPS_IDLE);
+        if (active) {
+            delay_ms = 1000 / FPS_ACTIVE;
+        } else if (s_bl == BL_DIM) {
+            delay_ms = 1000 / FPS_IDLE_DIM;   // 变暗后降帧率省 SPI/CPU
+        } else {
+            delay_ms = 1000 / FPS_IDLE;
+        }
 
         if (s_bl != BL_OFF) {
             // 动画时钟只在真正渲染时推进：背光熄灭期间冻结，唤醒后不会跳相位

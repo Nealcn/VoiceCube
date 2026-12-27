@@ -18,6 +18,7 @@ for i, a in enumerate(sys.argv):
         PORT = sys.argv[i + 1]
 NO_CLEAN = '--no-clean' in sys.argv
 PPM_DUMP = '--ppm-dump' in sys.argv
+PROF = '--prof' in sys.argv
 
 env = idf_env.make_env()
 idf_python = idf_env.idf_python()
@@ -44,7 +45,9 @@ if not NO_CLEAN and os.path.isdir(build_dir):
     subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', build_dir], capture_output=True)
 
 print("Rebuilding...")
-build_args = [idf_python, idf_py, 'build', f'-DVC_DISPLAY_PPM_DUMP={1 if PPM_DUMP else 0}']
+build_args = [idf_python, idf_py, 'build',
+              f'-DVC_DISPLAY_PPM_DUMP={1 if PPM_DUMP else 0}',
+              f'-DVC_DISPLAY_PROF={1 if PROF else 0}']
 r = run_cmd(build_args, "build")
 if r.returncode != 0:
     print("Build failed, check errors above")

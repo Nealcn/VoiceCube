@@ -184,16 +184,10 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             // long enough for audio streaming under load, short enough that
             // a silently vanished desktop is noticed quickly (faster
             // re-advertising → faster reconnect). Units: interval=1.25ms,
-            // supervision_timeout=10ms
-            struct ble_gap_upd_params params = {
-                .itvl_min = 12,
-                .itvl_max = 24,
-                .latency = 0,
-                .supervision_timeout = 800,  // 800 * 10ms = 8s
-                .min_ce_len = 0,
-                .max_ce_len = 0,
-            };
-            ble_gap_update_params(s_conn_handle, &params);
+            // supervision_timeout=10ms.
+            // 走 ble_service_update_conn_params 以便记录"上次下发的参数"
+            // （dedupe 去重用），空闲放宽后能正确恢复快速参数。
+            ble_service_update_conn_params(12, 24, 0);
         } else {
             // Connection failed; restart advertising
             start_advertising();
@@ -209,6 +203,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "disconnected, reason=%d %s", r, reason_str);
         s_connected = false;
         s_conn_handle = 0xffff;
+        s_params_set = false;   // 新连接重新下发连接参数，清掉上次的 dedupe 记录
         if (s_connect_cb) s_connect_cb(false);
         start_advertising();
         break;
@@ -416,5 +411,6 @@ void ble_service_update_conn_params(uint16_t itvl_min, uint16_t itvl_max,
         s_last_itvl_max = itvl_max;
         s_last_latency = latency;
         s_params_set = true;
+        ESP_LOGI(TAG, "conn params -> %u-%u (latency %u)", itvl_min, itvl_max, latency);
     }
 }

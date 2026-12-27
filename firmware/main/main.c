@@ -81,6 +81,18 @@ static void pcm_unlock(void) { if (s_pcm_mutex) xSemaphoreGive(s_pcm_mutex); }
 static esp_timer_handle_t s_asr_timeout_timer = NULL;
 #define ASR_TIMEOUT_MS 15000  // 15 seconds
 
+// BLE 空闲连接参数放宽：连接后空闲 60s（此时背光早已熄灭）把连接间隔从
+// 15-30ms 放到 60-100ms，把空闲时每秒 40-60 次的射频唤醒降下来。
+// latency 必须保持 0 —— Windows 对 peripheral 请求 latency 敏感，曾因此
+// 在松手瞬间断开（见 README 踩坑 #21）。任何按键/状态变化立刻恢复快速参数。
+// 广播参数不动（保持 100-125ms 快速广播，重连速度不受影响）。
+static esp_timer_handle_t s_ble_idle_timer = NULL;
+#define BLE_IDLE_RELAX_MS   60000
+#define BLE_IDLE_ITVL_MIN   48   // 60ms  (units of 1.25ms)
+#define BLE_IDLE_ITVL_MAX   80   // 100ms
+#define BLE_FAST_ITVL_MIN   12   // 15ms  = 连接建立时的快速参数
+#define BLE_FAST_ITVL_MAX   24   // 30ms
+
 // Forward declarations
 static void set_state(app_state_t new_state);
 static void stop_asr_timeout(void);
@@ -113,6 +125,39 @@ static void stop_asr_timeout(void)
     }
 }
 
+// ---- BLE 空闲连接参数放宽 ----
+static bool ble_idle_eligible(void)
+{
+    return ble_service_is_connected() &&
+           (s_state == APP_STATE_IDLE || s_state == APP_STATE_ADVERTISING);
+}
+
+static void ble_idle_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!ble_idle_eligible()) return;
+    ESP_LOGI(TAG, "BLE idle %d ms: relax conn interval -> %u-%u",
+             BLE_IDLE_RELAX_MS, BLE_IDLE_ITVL_MIN, BLE_IDLE_ITVL_MAX);
+    ble_service_update_conn_params(BLE_IDLE_ITVL_MIN, BLE_IDLE_ITVL_MAX, 0);
+}
+
+static void ble_idle_restart(void)
+{
+    if (!s_ble_idle_timer) return;
+    esp_timer_stop(s_ble_idle_timer);
+    if (ble_idle_eligible()) {
+        esp_timer_start_once(s_ble_idle_timer, (uint64_t)BLE_IDLE_RELAX_MS * 1000);
+    }
+}
+
+static void ble_idle_cancel_and_fast(void)
+{
+    if (s_ble_idle_timer) esp_timer_stop(s_ble_idle_timer);
+    if (ble_service_is_connected()) {
+        ble_service_update_conn_params(BLE_FAST_ITVL_MIN, BLE_FAST_ITVL_MAX, 0);
+    }
+}
+
 // ---- State name helper ----
 static const char *state_name(app_state_t state)
 {
@@ -132,12 +177,14 @@ static void set_state(app_state_t new_state)
         ESP_LOGI(TAG, "APP state: %s → %s", state_name(s_state), state_name(new_state));
         s_state = new_state;
     }
-    // NOTE: no dynamic connection-parameter switching here. The idle
-    // relaxation (30-60ms, latency 4) requested at button release made the
-    // Windows central drop the connection right at the end of a recording
-    // ("松手断连") — Windows is hostile to peripheral-requested latency.
-    // The CONNECT-time fast params (15-30ms, latency 0) stay for the whole
-    // connection, exactly as in the pre-overhaul firmware.
+    // 空闲（IDLE，或连接后还没进入过 IDLE 的 ADVERTISING）→ 启动 60s 放宽计时；
+    // 离开空闲（录音/等待识别）→ 立即恢复快速连接参数。
+    // 注意：放宽只改 interval，latency 始终为 0（Windows 对 latency 敏感）。
+    if (new_state == APP_STATE_IDLE) {
+        ble_idle_restart();
+    } else {
+        ble_idle_cancel_and_fast();
+    }
 }
 
 // ---- PCM accumulation (callback from ES8311 mic) ----
@@ -431,6 +478,7 @@ static void on_ble_connect(bool connected)
     display_set_ble_connected(connected);
 
     if (!connected) {
+        if (s_ble_idle_timer) esp_timer_stop(s_ble_idle_timer);
         stop_asr_timeout();
         if (s_state == APP_STATE_RECORDING) {
             es8311_mic_stop();
@@ -441,6 +489,9 @@ static void on_ble_connect(bool connected)
             set_state(APP_STATE_IDLE);
             display_set_state(DISP_STATE_IDLE);
         }
+    } else {
+        // 连接建立：若状态仍停在 ADVERTISING，从这里开始空闲放宽计时
+        ble_idle_restart();
     }
 }
 
@@ -539,6 +590,13 @@ void app_main(void)
         .name = "asr_timeout"
     };
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_asr_timeout_timer));
+
+    // BLE 空闲放宽定时器（60s 一次触发，见 ble_idle_* 函数）
+    esp_timer_create_args_t ble_idle_args = {
+        .callback = ble_idle_timer_cb,
+        .name = "ble_idle"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&ble_idle_args, &s_ble_idle_timer));
 
     // Initialize LED matrix (visual feedback)
     ESP_ERROR_CHECK(display_init());

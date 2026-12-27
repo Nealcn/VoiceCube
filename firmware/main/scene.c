@@ -13,7 +13,15 @@
 #include "render.h"
 #include "display.h"
 
+// 渲染耗时剖面日志：默认关闭（省串口输出与计时开销）。
+// 排查性能时用 build_fw.py --prof 或 -DVC_DISPLAY_PROF=1 打开。
+#ifndef VC_DISPLAY_PROF
+#define VC_DISPLAY_PROF 0
+#endif
+
+#if VC_DISPLAY_PROF
 static const char *TAG = "scene";
+#endif
 
 #define RGB565(r, g, b) ((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3))
 
@@ -217,12 +225,15 @@ static __attribute__((noinline)) void light_output_band(int band, int bh)
  * 逐带累加：每个 16 行一带先把三个通道清零，把所有光斑的贡献累加进去，
  * 再统一施加 scrim、Bayer 抖动、clamp 并收成 RGB565 写进帧缓冲。
  */
+#if VC_DISPLAY_PROF
 static int64_t s_ld_acc_us = 0, s_ld_out_us = 0;
+#endif
 
 static __attribute__((noinline)) void light_field(const scene_def_t *sc, int64_t t_ms)
 {
-    int64_t ta = esp_timer_get_time();
+#if VC_DISPLAY_PROF
     s_ld_acc_us = 0; s_ld_out_us = 0;
+#endif
     uint8_t cr = (uint8_t)((((sc->color >> 11) & 0x1F) << 3) | (((sc->color >> 11) & 0x1F) >> 2));
     uint8_t cg = (uint8_t)((((sc->color >> 5) & 0x3F) << 2) | (((sc->color >> 5) & 0x3F) >> 4));
     uint8_t cb = (uint8_t)(((sc->color & 0x1F) << 3) | ((sc->color & 0x1F) >> 2));
@@ -230,7 +241,9 @@ static __attribute__((noinline)) void light_field(const scene_def_t *sc, int64_t
     for (int band = 0; band < RENDER_H; band += BAND_H) {
         int bh = (band + BAND_H <= RENDER_H) ? BAND_H : (RENDER_H - band);
         memset(s_acc, 0, bh * RENDER_W * sizeof(uint32_t));
+#if VC_DISPLAY_PROF
         int64_t tb0 = esp_timer_get_time();
+#endif
 
         for (int bi = 0; bi < sc->n_blobs; bi++) {
             const scene_blob_t *bl = &sc->blobs[bi];
@@ -279,11 +292,15 @@ static __attribute__((noinline)) void light_field(const scene_def_t *sc, int64_t
             }
         }
 
+#if VC_DISPLAY_PROF
         int64_t tb1 = esp_timer_get_time();
         s_ld_acc_us += tb1 - tb0;
+#endif
 
         light_output_band(band, bh);
+#if VC_DISPLAY_PROF
         s_ld_out_us += esp_timer_get_time() - tb1;
+#endif
     }
 }
 
@@ -366,14 +383,20 @@ static void symbol_flash(int64_t t_ms, uint64_t state_since_ms, uint16_t fg)
 /** @brief 渲染一个场景定义（光场 + 符号 + 文字） */
 static void render_scene_def(const scene_def_t *sc, int64_t t_ms, int64_t state_since_ms)
 {
+#if VC_DISPLAY_PROF
     int64_t t0 = esp_timer_get_time();
+#endif
     light_field(sc, t_ms);
+#if VC_DISPLAY_PROF
     int64_t t1 = esp_timer_get_time();
+#endif
 
     // 符号与文字取同色系的高亮版本
     uint16_t fg = RGB565(0xF0, 0xF4, 0xFA);
 
+#if VC_DISPLAY_PROF
     int64_t ts0 = esp_timer_get_time();
+#endif
     if (sc->has_symbol) {
         switch (sc->symbol) {
         case SYM_RECORD: symbol_record(t_ms, fg); break;
@@ -384,19 +407,23 @@ static void render_scene_def(const scene_def_t *sc, int64_t t_ms, int64_t state_
         default: break;
         }
     }
+#if VC_DISPLAY_PROF
     int64_t ts1 = esp_timer_get_time();
+#endif
 
     render_text_centered(RENDER_W / 2, 96, sc->label, fg);
+#if VC_DISPLAY_PROF
     int64_t t2 = esp_timer_get_time();
-    int64_t sym_us = ts1 - ts0, text_us = t2 - ts1;
-
     static uint32_t s_dbg_cnt = 0;
     s_dbg_cnt++;
-    if (s_dbg_cnt <= 2 || (s_dbg_cnt % 120) == 0) {
+    // 30 帧一次：空闲 10fps 时 3 秒一条，变暗 3fps 时 10 秒一条 —— 间隔本身
+    // 就是帧率的直接观测；120 帧的间隔在变暗窗口里根本凑不满一条。
+    if (s_dbg_cnt <= 2 || (s_dbg_cnt % 30) == 0) {
         ESP_LOGI(TAG, "prof[%lu]: light=%lld us acc=%lld out=%lld sym=%lld text=%lld", (unsigned long)s_dbg_cnt,
                  (long long)(t1 - t0), (long long)s_ld_acc_us, (long long)s_ld_out_us,
-                 (long long)sym_us, (long long)text_us);
+                 (long long)(ts1 - ts0), (long long)(t2 - ts1));
     }
+#endif
 }
 
 void scene_render(disp_state_t state, bool connected, int64_t t_ms, int64_t state_since_ms)
@@ -408,13 +435,16 @@ void scene_render(disp_state_t state, bool connected, int64_t t_ms, int64_t stat
         idx = s_map_disp[state];
     }
 
+#if VC_DISPLAY_PROF
     int64_t t0 = esp_timer_get_time();
     render_scene_def(&s_scenes[idx], t_ms, state_since_ms);
-
     int64_t cost = esp_timer_get_time() - t0;
     if (cost > 5000) {   // 超预算才打印
         ESP_LOGI(TAG, "scene render SLOW %lld us", (long long)cost);
     }
+#else
+    render_scene_def(&s_scenes[idx], t_ms, state_since_ms);
+#endif
 }
 
 int scene_count(void)

@@ -13,6 +13,7 @@ import idf_env
 
 NO_CLEAN = '--no-clean' in sys.argv
 PPM_DUMP = '--ppm-dump' in sys.argv
+PROF = '--prof' in sys.argv
 
 env = idf_env.make_env()
 idf_python = idf_env.idf_python()
@@ -55,7 +56,9 @@ if not NO_CLEAN:
         print("SET-TARGET FAILED, see build_log.txt")
         sys.exit(1)
 
-build_args = [idf_python, idf_py, 'build', f'-DVC_DISPLAY_PPM_DUMP={1 if PPM_DUMP else 0}']
+build_args = [idf_python, idf_py, 'build',
+              f'-DVC_DISPLAY_PPM_DUMP={1 if PPM_DUMP else 0}',
+              f'-DVC_DISPLAY_PROF={1 if PROF else 0}']
 if PPM_DUMP:
     print("PPM dump enabled")
 result = run_step('build', build_args)

@@ -9,6 +9,7 @@
 
 static const char *TAG = "es8311";
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
+static i2c_master_dev_handle_t s_es8311_dev = NULL;
 
 static void power_pca9557(void)
 {
@@ -54,6 +55,35 @@ static void es8311_reg_init(i2c_master_dev_handle_t dev)
     ESP_LOGI(TAG, "ES8311 OK (ADC, DAC muted)");
 }
 
+static void es8311_write_reg(uint8_t reg, uint8_t val)
+{
+    if (!s_es8311_dev) return;
+    uint8_t b[2] = { reg, val };
+    i2c_master_transmit(s_es8311_dev, b, 2, pdMS_TO_TICKS(100));
+}
+
+/* 待机时关掉 PGA 与麦克风偏压以省电，录音开始时再恢复。
+ * 寄存器值取自 es8311_reg_init 的同一组值。 */
+static void es8311_power_up(void)
+{
+    // 只恢复 PGA + 麦克风偏压（0x0D 模拟电源全程保持开启，见 power_down 注释）
+    es8311_write_reg(0x0E, 0x02);   // PGA enable
+    es8311_write_reg(0x15, 0x40);   // mic bias
+    vTaskDelay(pdMS_TO_TICKS(30));  // 等偏压 / PGA 稳定（实测无瞬态）
+}
+
+static void es8311_power_down(void)
+{
+    // 只关麦克风偏压与 PGA。
+    // 注意：不能关 0x0D（模拟电源）—— 实测每次重新上电都会在 PCM 开头
+    // 产生一个衰减直流阶跃（avg≈1140, 持续 ~200ms），明显影响首句识别；
+    // 调整上电顺序、软件 DC blocker 都不能完全消除（首帧仍有残余尖峰）。
+    // 只切 PGA+偏压则实测与基线一致（avg≈1~6），零瞬态。
+    es8311_write_reg(0x15, 0x00);   // mic bias off
+    es8311_write_reg(0x0E, 0x00);   // PGA off
+    vTaskDelay(pdMS_TO_TICKS(5));
+}
+
 esp_err_t es8311_audio_init(es8311_codec_handle_t *out_handle)
 {
     if (!out_handle) return ESP_ERR_INVALID_ARG;
@@ -89,10 +119,12 @@ esp_err_t es8311_audio_init(es8311_codec_handle_t *out_handle)
     };
     if (i2s_set_pin(I2S_NUM_0, &pin_cfg) != ESP_OK) goto fail;
 
-    i2c_master_dev_handle_t es8311_dev;
     i2c_device_config_t edev = { .device_address = ES8311_I2C_ADDR, .scl_speed_hz = 100000 };
-    if (i2c_master_bus_add_device(s_i2c_bus, &edev, &es8311_dev) != ESP_OK) goto fail;
-    es8311_reg_init(es8311_dev);
+    if (i2c_master_bus_add_device(s_i2c_bus, &edev, &s_es8311_dev) != ESP_OK) goto fail;
+    es8311_reg_init(s_es8311_dev);
+
+    // 初始化完成后立即待机：等第一次录音开始时再上电
+    es8311_power_down();
 
     *out_handle = (es8311_codec_handle_t)1;
     ESP_LOGI(TAG, "=== init DONE ===");
@@ -104,8 +136,19 @@ fail:
     return ESP_FAIL;
 }
 
-esp_err_t es8311_audio_start_capture(es8311_codec_handle_t h) { (void)h; return ESP_OK; }
-esp_err_t es8311_audio_stop_capture(es8311_codec_handle_t h)  { (void)h; return ESP_OK; }
+esp_err_t es8311_audio_start_capture(es8311_codec_handle_t h)
+{
+    (void)h;
+    es8311_power_up();
+    return ESP_OK;
+}
+
+esp_err_t es8311_audio_stop_capture(es8311_codec_handle_t h)
+{
+    (void)h;
+    es8311_power_down();
+    return ESP_OK;
+}
 
 esp_err_t es8311_audio_read(es8311_codec_handle_t h, void *buf, size_t len, size_t *br, int tmo)
 {
@@ -122,5 +165,6 @@ esp_err_t es8311_audio_deinit(es8311_codec_handle_t h)
     (void)h;
     i2s_driver_uninstall(I2S_NUM_0);
     if (s_i2c_bus) i2c_del_master_bus(s_i2c_bus);
+    s_es8311_dev = NULL;
     return ESP_OK;
 }

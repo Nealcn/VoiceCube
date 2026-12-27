@@ -51,7 +51,7 @@
 // --- Display power management ---
 // Backlight dims after DISPLAY_DIM_DELAY_MS of inactivity and turns off after
 // DISPLAY_OFF_DELAY_MS; any button/BLE/state activity wakes it back up.
-#define DISPLAY_BRIGHTNESS_DEFAULT 31        // % (0-100), wake level
-#define DISPLAY_DIM_BRIGHTNESS     10        // % dimmed level
+#define DISPLAY_BRIGHTNESS_DEFAULT 20        // % (0-100), wake level (was 31)
+#define DISPLAY_DIM_BRIGHTNESS     5         // % dimmed level (was 10)
 #define DISPLAY_DIM_DELAY_MS       30000     // idle before dimming
 #define DISPLAY_OFF_DELAY_MS       60000     // idle before backlight off
