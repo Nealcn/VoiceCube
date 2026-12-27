@@ -1,69 +1,42 @@
 #!/usr/bin/env python3
-"""Build M5AtomS3 Voice Stick firmware using ESP-IDF directly."""
+"""Build M5AtomS3 Voice Stick firmware using ESP-IDF directly.
+
+    python build_fw.py              # 全量构建（清 build 目录）
+    python build_fw.py --no-clean   # 增量构建（迭代用，快很多）
+"""
 import os
 import sys
 import subprocess
 
-# Remove MSYSTEM from environment - this is the key fix for ESP-IDF on Windows
-env = os.environ.copy()
-env.pop('MSYSTEM', None)
-env.pop('MSYSCON', None)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
+import idf_env
 
-# Set IDF paths
-IDF_PATH = r'D:\esp-idf'
-IDF_TOOLS_PATH = r'D:\espressif'
-env['IDF_PATH'] = IDF_PATH
-env['IDF_TOOLS_PATH'] = IDF_TOOLS_PATH
+NO_CLEAN = '--no-clean' in sys.argv
+PPM_DUMP = '--ppm-dump' in sys.argv
 
-# ESP-IDF Python environment
-python_env_dir = r'C:\Users\Administrator\.espressif\python_env\idf5.5_py3.10_env\Scripts'
-env['IDF_PYTHON_ENV_PATH'] = os.path.dirname(python_env_dir)  # parent dir
-
-# Find cmake, ninja, and toolchain
-tools_bin = [
-    python_env_dir,
-    os.path.join(IDF_TOOLS_PATH, 'tools', 'cmake', '3.30.2', 'bin'),
-    os.path.join(IDF_TOOLS_PATH, 'tools', 'ninja', '1.12.1'),
-    os.path.join(IDF_TOOLS_PATH, 'tools', 'xtensa-esp-elf', 'esp-14.2.0_20260121', 'xtensa-esp-elf', 'bin'),
-    os.path.join(IDF_TOOLS_PATH, 'tools', 'esp32ulp-elf', '2.38_20240113', 'esp32ulp-elf', 'bin'),
-    os.path.join(IDF_TOOLS_PATH, 'tools', 'idf-exe', '1.0.3'),
-    os.path.join(IDF_PATH, 'tools'),
-    os.path.join(IDF_PATH, 'tools', 'esp_app_trace'),
-]
-
-# Add to PATH - check which dirs actually exist
-existing_paths = []
-for p in tools_bin:
-    if os.path.isdir(p):
-        existing_paths.append(p)
-    else:
-        # Try to find the correct version directory
-        print(f"Warning: {p} not found")
-
-env['PATH'] = ';'.join(existing_paths) + ';' + env.get('PATH', '')
-
-# Use IDF Python environment's interpreter
-idf_python = os.path.join(python_env_dir, 'python.exe')
+env = idf_env.make_env()
+idf_python = idf_env.idf_python()
+idf_py = idf_env.idf_py()
 
 firmware_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'firmware')
 os.chdir(firmware_dir)
 
-# Clean previous build artifacts
 build_dir = os.path.join(firmware_dir, 'build')
-if os.path.isdir(build_dir):
+if os.path.isdir(build_dir) and not NO_CLEAN:
     print(f"Removing old build directory: {build_dir}")
-    # Use system command for Windows robustness
     subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', build_dir], capture_output=True)
 
 log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'build_log.txt')
 
-def run_step(step_name, args, timeout=300):
-    with open(log_file, 'a') as log:
+
+def run_step(step_name, args, timeout=600):
+    with open(log_file, 'a', encoding='utf-8') as log:
         log.write(f'\n=== {step_name} ===\n')
         log.flush()
         result = subprocess.run(
             args, cwd=firmware_dir, env=env,
-            capture_output=True, text=True, timeout=timeout
+            capture_output=True, text=True, timeout=timeout,
+            errors='replace',
         )
         log.write(f'STDOUT:\n{result.stdout}\n')
         log.write(f'STDERR:\n{result.stderr}\n')
@@ -71,29 +44,31 @@ def run_step(step_name, args, timeout=300):
         log.flush()
         return result
 
-with open(log_file, 'w') as log:
-    log.write(f'Starting build\nCWD: {firmware_dir}\n')
-    log.write(f'MSYSTEM in clean env: {env.get("MSYSTEM", "NOT_SET")}\n')
-    log.write(f'PATH: {";".join(existing_paths)}\n\n')
+
+with open(log_file, 'w', encoding='utf-8') as log:
+    log.write(f"Starting build (clean={not NO_CLEAN})\nCWD: {firmware_dir}\n\n")
     log.flush()
 
-# Step 1: set-target (only needed first time)
-result = run_step('set-target esp32s3',
-    [idf_python, os.path.join(IDF_PATH, 'tools', 'idf.py'), 'set-target', 'esp32s3'],
-    timeout=120
-)
-if result.returncode != 0:
-    print("SET-TARGET FAILED, see build_log.txt")
-    sys.exit(1)
+if not NO_CLEAN:
+    result = run_step('set-target esp32s3', [idf_python, idf_py, 'set-target', 'esp32s3'], timeout=120)
+    if result.returncode != 0:
+        print("SET-TARGET FAILED, see build_log.txt")
+        sys.exit(1)
 
-# Step 2: build
-result = run_step('build',
-    [idf_python, os.path.join(IDF_PATH, 'tools', 'idf.py'), 'build'],
-    timeout=300
-)
+build_args = [idf_python, idf_py, 'build', f'-DVC_DISPLAY_PPM_DUMP={1 if PPM_DUMP else 0}']
+if PPM_DUMP:
+    print("PPM dump enabled")
+result = run_step('build', build_args)
 
 if result.returncode == 0:
     print("BUILD SUCCESS!")
+    # 把构建日志里的警告/错误行也打到控制台，便于快速判断
+    for line in (result.stdout + result.stderr).split('\n'):
+        if 'warning:' in line or 'error:' in line:
+            print('  ' + line.strip())
 else:
     print("BUILD FAILED, see build_log.txt")
+    for line in (result.stdout + result.stderr).split('\n'):
+        if 'error:' in line:
+            print('  ' + line.strip())
     sys.exit(1)
